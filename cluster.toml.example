@@ -1,0 +1,113 @@
+# Antigravity Cluster Hub 配置文件模板
+# 复制到 ~/.config/antigravity-cluster-hub/cluster.toml 并按你的实际环境修改。
+# 建议权限设为 chmod 600 ~/.config/antigravity-cluster-hub/cluster.toml
+
+# 允许访问 Daemon 的局域网 / Tailscale 网段（仍需 Bearer Token 校验，环回地址免鉴权）
+allowed_cidrs = [
+  "127.0.0.0/8",
+  "::1/128",
+  "192.168.1.0/24",
+  "100.64.0.0/10",
+]
+
+# 排除出项目名推断的无意义目录名
+ignored_path_names = ["", "/", "home", "Users", "scratch", "projects"]
+schedule_hook_cmd = ""
+enable_conversation_tags = true
+shared_gpu_lock_globs = []
+extra_lock_paths = []
+
+# 本机主算力节点
+[local_node]
+id = "primary-gpu"
+label = "Primary GPU Host"
+role = "compute"
+disk_mount = "/"
+cpu_slots = 2
+
+# 节点显示简称映射（可选）
+[host_labels]
+primary-gpu = "GPU"
+mac-worker = "Mac"
+public_cloud = "公有云"
+
+# 远端节点（通过 SSH BatchMode 免密采集；compute 节点支持任务卸载与甘特图跨泳道改派）
+[[remote_nodes]]
+id = "mac-worker"
+label = "Mac mini (M4)"
+role = "compute"
+ssh_host = "mac-worker"
+platform = "macos"
+disk_mount = "/"
+ollama_port = 11434
+poll_interval_sec = 5.0
+offline_poll_interval_sec = 10.0
+slots = 2
+
+[[remote_nodes]]
+id = "laptop-node"
+label = "Laptop"
+role = "monitor"
+ssh_host = "laptop"
+platform = "linux"
+disk_mount = "/"
+poll_interval_sec = 10.0
+offline_poll_interval_sec = 20.0
+
+[[remote_nodes]]
+id = "nas-monitor"
+label = "NAS Storage"
+role = "monitor"
+ssh_host = "nas"
+platform = "qnap"
+prefer_cached_disk = true
+poll_interval_sec = 30.0
+offline_poll_interval_sec = 30.0
+fallback_hostname = "NAS"
+
+# 外部 Worker / 本地 WebUI 监控配置（可选）
+[[external_workers]]
+id = "ext-example-worker"
+service_name = "example-worker.service"
+human_title = "Example Cloud Worker"
+source_kind = "cloud_web"
+source_host = "public_cloud"
+direction = "公有云 → GPU"
+node_id = "primary-gpu"
+lock_glob = ""
+log_path = ""
+can_control = true
+match_keywords = ["Example"]
+idle_hint = "在线轮询云端任务"
+stopped_hint = "已暂停拉取"
+active_hint = "正在执行云端任务"
+
+[[external_workers]]
+id = "ext-comfyui"
+service_name = "comfyui.service"
+human_title = "ComfyUI WebUI 出图服务"
+source_kind = "local_webui"
+source_host = "primary-gpu"
+direction = "本地 WebUI → GPU"
+node_id = "primary-gpu"
+can_control = false
+match_keywords = ["ComfyUI"]
+idle_hint = "在线待命 (:8188)"
+stopped_hint = "服务未运行"
+queue_url = "http://127.0.0.1:8188/queue"
+is_comfyui = true
+
+# GPU 进程人性化标签规则（按顺序匹配）
+[[process_label_rules]]
+keywords = ["comfyui"]
+cwd_keywords = ["comfyui"]
+label = "🎨 ComfyUI WebUI 出图服务"
+default_project = "ComfyUI"
+exclude_from_activity = true
+
+[[process_label_rules]]
+keywords = ["ollama"]
+proc_names = ["ollama"]
+label = "🤖 Ollama 本地模型推理"
+default_project = "Ollama"
+exclude_from_activity = false

@@ -1,0 +1,501 @@
+export interface GanttNode {
+  id: string;
+  label: string;
+  role: 'compute' | 'monitor';
+  online: boolean;
+  paused: boolean;
+}
+
+export interface GanttJobProgress {
+  percent?: number | null;
+  label?: string;
+  eta?: string;
+  remaining_sec?: number | null;
+  source?: string;
+}
+
+export interface GanttJob {
+  id: string;
+  title: string;
+  job_type: string;
+  vram_gb: number;
+  status: string;
+  target_requested: string;
+  target_assigned?: string | null;
+  tier?: number;
+  migratable?: boolean;
+  priority: number;
+  created_at: number;
+  started_at?: number | null;
+  finished_at?: number | null;
+  session_title?: string;
+  session_label?: string;
+  project_name?: string;
+  conversation_id?: string;
+  block_reason?: string;
+  queue_order?: number;
+  estimated_duration_sec?: number | null;
+  not_before?: number | null;
+  projected_start_at?: number | null;
+  projected_end_at?: number | null;
+  projected_duration_sec?: number | null;
+  eta_confidence?: string | null;
+  eta_label?: string;
+  slot_index?: number;
+  progress?: GanttJobProgress | null;
+}
+
+export interface GanttPlanItem {
+  job_id: string;
+  target_assigned?: string;
+  queue_order?: number;
+  not_before?: number;
+  clear_not_before?: boolean;
+  estimated_duration_sec?: number;
+  tier?: number;
+}
+
+export interface GanttOptions {
+  nodes: GanttNode[];
+  jobs: GanttJob[];
+  windowHours: number;
+  nowTs: number;
+  canUndo: boolean;
+  canSendMessage: boolean;
+  lastSummary: string;
+  esc: (s: unknown) => string;
+}
+
+interface LaneDef {
+  key: string;
+  nodeId: string;
+  kind: 'gpu' | 'cpu' | 'secondary';
+  title: string;
+  sub: string;
+  paused: boolean;
+  offline: boolean;
+}
+
+function fmtHM(ts: number): string {
+  const d = new Date(ts * 1000);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function fmtShortDur(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm === 0 ? `${h}h` : `${h}h${rm}m`;
+}
+
+function confidenceIcon(conf?: string | null): string {
+  switch (conf) {
+    case 'live_progress':
+      return '⚡';
+    case 'history_ema':
+      return '📈';
+    case 'user_override':
+      return '✋';
+    default:
+      return '~';
+  }
+}
+
+export function buildLanes(nodes: GanttNode[]): LaneDef[] {
+  const compute = nodes.filter((n) => n.role === 'compute');
+  const lanes: LaneDef[] = [];
+  if (compute.length > 0) {
+    const primary = compute[0];
+    lanes.push({
+      key: `${primary.id}:gpu`,
+      nodeId: primary.id,
+      kind: 'gpu',
+      title: `${primary.label}`,
+      sub: 'GPU 独占槽位',
+      paused: primary.paused,
+      offline: !primary.online,
+    });
+    lanes.push({
+      key: `${primary.id}:cpu`,
+      nodeId: primary.id,
+      kind: 'cpu',
+      title: `${primary.label}`,
+      sub: 'CPU 轻量槽位',
+      paused: primary.paused,
+      offline: !primary.online,
+    });
+  }
+  for (let i = 1; i < compute.length; i++) {
+    const sec = compute[i];
+    lanes.push({
+      key: `${sec.id}:sec`,
+      nodeId: sec.id,
+      kind: 'secondary',
+      title: sec.label,
+      sub: '并发执行槽位',
+      paused: sec.paused,
+      offline: !sec.online,
+    });
+  }
+  return lanes;
+}
+
+function laneKeyForJob(job: GanttJob, lanes: LaneDef[]): string {
+  const primary = lanes.find((l) => l.kind === 'gpu');
+  const primaryId = primary ? primary.nodeId : '5080';
+  const tgt = job.target_assigned || job.target_requested || primaryId;
+  const isGpu = job.job_type === 'gpu' || job.vram_gb > 0;
+  if (tgt === primaryId || tgt === '5080') {
+    return isGpu ? `${primaryId}:gpu` : `${primaryId}:cpu`;
+  }
+  const sec = lanes.find((l) => l.nodeId === tgt && l.kind === 'secondary');
+  if (sec) return sec.key;
+  return isGpu ? `${primaryId}:gpu` : `${primaryId}:cpu`;
+}
+
+export function renderGanttHTML(opts: GanttOptions): string {
+  const { nodes, jobs, windowHours, nowTs, canUndo, canSendMessage, lastSummary, esc } = opts;
+  const lanes = buildLanes(nodes);
+  const activeJobs = jobs.filter((j) => ['running', 'queued', 'blocked_external'].includes(j.status));
+
+  const windowSec = Math.max(3600, windowHours * 3600);
+  const originTs = nowTs - Math.min(900, windowSec * 0.08);
+  const endTs = originTs + windowSec;
+  const pct = (ts: number) => Math.max(0, Math.min(100, ((ts - originTs) / windowSec) * 100));
+
+  const tickCount = windowHours <= 1 ? 6 : windowHours <= 3 ? 6 : 8;
+  const tickStep = windowSec / tickCount;
+  const ticks: Array<{ left: number; label: string }> = [];
+  for (let i = 0; i <= tickCount; i++) {
+    const t = originTs + i * tickStep;
+    ticks.push({ left: (i / tickCount) * 100, label: fmtHM(t) });
+  }
+  const nowLeft = pct(nowTs);
+
+  const grouped = new Map<string, GanttJob[]>();
+  for (const l of lanes) grouped.set(l.key, []);
+  for (const j of activeJobs) {
+    const lk = laneKeyForJob(j, lanes);
+    const arr = grouped.get(lk) || [];
+    arr.push(j);
+    grouped.set(lk, arr);
+  }
+
+  return `
+    <div class="gantt-wrap" data-origin="${originTs}" data-window="${windowSec}" data-now="${nowTs}">
+      <div class="gantt-toolbar">
+        <div class="gantt-legend">
+          <span>拖动条体：<strong>调序 / 跨机改派 / 右拖预约延迟</strong></span>
+          <span>拖右边缘：<strong>修正时长（自动级联 ETA）</strong></span>
+          <span class="pill">⚡实时进度 · 📈历史均值 · ✋手动 · ~估算</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+          <div class="tabs">
+            ${[1, 3, 12, 24]
+              .map(
+                (h) =>
+                  `<button class="tab ${windowHours === h ? 'active' : ''}" data-action="gantt-zoom" data-hours="${h}">${h}h</button>`,
+              )
+              .join('')}
+          </div>
+          ${canUndo ? `<button class="btn sm" data-action="gantt-undo">↩ 撤销</button>` : ''}
+          ${canSendMessage ? `<button class="btn sm primary" data-action="gantt-sync-chat">📤 同步到对话</button>` : ''}
+        </div>
+      </div>
+
+      ${
+        lastSummary
+          ? `<div class="gantt-receipt">✅ ${esc(lastSummary)}</div>`
+          : ''
+      }
+
+      <div class="gantt-board">
+        <div class="gantt-row gantt-ruler-row">
+          <div class="gantt-lane-label ruler-label">泳道 / 时间线</div>
+          <div class="gantt-track ruler-track">
+            ${ticks
+              .map(
+                (t) =>
+                  `<div class="gantt-tick" style="left:${t.left.toFixed(2)}%"><span>${esc(t.label)}</span></div>`,
+              )
+              .join('')}
+            <div class="gantt-now-line" style="left:${nowLeft.toFixed(2)}%"><span class="gantt-now-tag">现在</span></div>
+          </div>
+        </div>
+
+        ${lanes
+          .map((lane) => {
+            const laneJobs = (grouped.get(lane.key) || []).sort(
+              (a, b) => (a.projected_start_at ?? a.created_at) - (b.projected_start_at ?? b.created_at),
+            );
+            const rowHeight = Math.max(54, 46 + (Math.max(0, ...laneJobs.map((j) => j.slot_index ?? 0)) * 34));
+            return `
+              <div class="gantt-row gantt-drop-lane" data-lane-key="${esc(lane.key)}" data-node-id="${esc(lane.nodeId)}" data-lane-kind="${esc(lane.kind)}">
+                <div class="gantt-lane-label">
+                  <div class="lane-title">${esc(lane.title)}</div>
+                  <div class="lane-sub">${esc(lane.sub)}${lane.offline ? ' · 离线' : lane.paused ? ' · 已暂停' : ''}</div>
+                </div>
+                <div class="gantt-track" style="height:${rowHeight}px">
+                  ${ticks
+                    .map((t) => `<div class="gantt-grid-line" style="left:${t.left.toFixed(2)}%"></div>`)
+                    .join('')}
+                  <div class="gantt-now-line" style="left:${nowLeft.toFixed(2)}%"></div>
+                  ${
+                    laneJobs.length === 0
+                      ? `<div class="gantt-empty-lane">空闲 — 可拖入可迁移任务</div>`
+                      : laneJobs
+                          .map((j) => {
+                            const sTs = j.projected_start_at ?? Math.max(nowTs, j.not_before ?? nowTs);
+                            const durSec = Math.max(60, j.projected_duration_sec ?? j.estimated_duration_sec ?? 300);
+                            const eTs = j.projected_end_at ?? (sTs + durSec);
+                            const left = pct(sTs);
+                            const right = pct(eTs);
+                            const width = Math.max(4.5, Math.min(100 - left, right - left));
+                            const slotTop = 8 + (j.slot_index ?? 0) * 34;
+                            const isRunning = j.status === 'running';
+                            const isBlocked = j.status === 'blocked_external';
+                            const pctDone = isRunning && j.progress?.percent != null ? Math.max(0, Math.min(100, j.progress.percent)) : 0;
+                            const endOutside = eTs > endTs ? ' +' : '';
+                            const icon = confidenceIcon(j.eta_confidence);
+                            const cls = isRunning ? 'running' : isBlocked ? 'blocked' : 'queued';
+                            const tip = `${j.title}\n状态: ${j.status}\n预计: ${fmtHM(sTs)} – ${fmtHM(eTs)} (${fmtShortDur(durSec)})\n来源: ${j.session_title || j.project_name || j.target_assigned || ''}\n${j.eta_label || ''}`;
+                            return `
+                              <div class="gantt-bar ${cls} ${j.migratable ? 'migratable' : 'locked-node'}"
+                                   data-job-id="${esc(j.id)}"
+                                   data-status="${esc(j.status)}"
+                                   data-migratable="${j.migratable ? '1' : '0'}"
+                                   data-is-gpu="${j.job_type === 'gpu' || j.vram_gb > 0 ? '1' : '0'}"
+                                   data-start="${sTs}"
+                                   data-duration="${durSec}"
+                                   data-order="${j.queue_order ?? j.created_at}"
+                                   style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;top:${slotTop}px"
+                                   title="${esc(tip)}">
+                                ${isRunning && pctDone > 0 ? `<div class="gantt-bar-fill" style="width:${pctDone}%"></div>` : ''}
+                                <div class="gantt-bar-content">
+                                  <span class="gantt-bar-title">${icon} ${esc(j.title)}</span>
+                                  <span class="gantt-bar-meta">${fmtHM(eTs)}${endOutside} · ${fmtShortDur(durSec)}</span>
+                                </div>
+                                <div class="gantt-resize-handle" data-resize-job="${esc(j.id)}" title="拖动调整预估时长"></div>
+                              </div>
+                            `;
+                          })
+                          .join('')
+                  }
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+      ${
+        activeJobs.length === 0
+          ? `<div class="empty" style="padding:14px">当前无运行或排队任务。派遣任务后将在此自动生成动态 ETA 时间线并支持拖拽优化。</div>`
+          : ''
+      }
+      <div class="gantt-drag-hint" id="gantt-drag-hint" style="display:none"></div>
+    </div>
+  `;
+}
+
+export function bindGanttInteractions(
+  root: HTMLElement,
+  opts: {
+    onCommitPlan: (items: GanttPlanItem[], undoSnapshot: GanttPlanItem[], description: string) => Promise<void>;
+    onReject: (msg: string) => void;
+    jobs: GanttJob[];
+  },
+): void {
+  const wrap = root.querySelector<HTMLElement>('.gantt-wrap');
+  if (!wrap) return;
+  const hint = wrap.querySelector<HTMLElement>('#gantt-drag-hint');
+  const originTs = Number(wrap.dataset.origin || 0);
+  const windowSec = Number(wrap.dataset.window || 10800);
+  const nowTs = Number(wrap.dataset.now || Date.now() / 1000);
+
+  const jobsById = new Map(opts.jobs.map((j) => [j.id, j]));
+
+  const showHint = (txt: string, danger = false) => {
+    if (!hint) return;
+    hint.textContent = txt;
+    hint.style.display = 'block';
+    hint.className = danger ? 'gantt-drag-hint danger' : 'gantt-drag-hint';
+  };
+  const hideHint = () => {
+    if (hint) hint.style.display = 'none';
+  };
+
+  wrap.querySelectorAll<HTMLElement>('.gantt-bar').forEach((bar) => {
+    bar.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      const targetEl = ev.target as HTMLElement;
+      const isResize = targetEl.classList.contains('gantt-resize-handle');
+      const jobId = bar.dataset.jobId || '';
+      const job = jobsById.get(jobId);
+      if (!job) return;
+
+      const isRunning = job.status === 'running';
+      if (isRunning && !isResize) {
+        opts.onReject(`运行中任务「${job.title}」不可直接拖走，请拖动右缘修正预估时长或先取消重跑`);
+        return;
+      }
+
+      ev.preventDefault();
+      bar.setPointerCapture(ev.pointerId);
+      const track = bar.closest<HTMLElement>('.gantt-track');
+      const trackRect = track?.getBoundingClientRect();
+      if (!trackRect || trackRect.width <= 0) return;
+
+      const startX = ev.clientX;
+      const origLeftPct = parseFloat(bar.style.left) || 0;
+      const origWidthPct = parseFloat(bar.style.width) || 6;
+      const origStartTs = Number(bar.dataset.start || nowTs);
+      const origDurSec = Number(bar.dataset.duration || 300);
+      const origTarget = job.target_assigned || job.target_requested;
+      const origOrder = job.queue_order ?? job.created_at;
+      const origNotBefore = job.not_before ?? undefined;
+      const origEst = job.estimated_duration_sec ?? undefined;
+
+      let curLaneEl = bar.closest<HTMLElement>('.gantt-drop-lane');
+      let lastDeltaPx = 0;
+      bar.classList.add('dragging');
+
+      const onMove = (me: PointerEvent) => {
+        const dx = me.clientX - startX;
+        lastDeltaPx = dx;
+        const deltaSec = (dx / trackRect.width) * windowSec;
+
+        if (isResize) {
+          const step = me.altKey ? 60 : 300;
+          const nextDur = Math.max(60, Math.round((origDurSec + deltaSec) / step) * step);
+          const nextW = Math.max(3.5, Math.min(100 - origLeftPct, (nextDur / windowSec) * 100));
+          bar.style.width = `${nextW.toFixed(2)}%`;
+          showHint(`松手将「${job.title}」预估时长设为 ${fmtShortDur(nextDur)}（预计 ${fmtHM(origStartTs + nextDur)} 完成）`);
+          return;
+        }
+
+        const nextLeft = Math.max(0, Math.min(100 - origWidthPct, origLeftPct + (dx / trackRect.width) * 100));
+        bar.style.left = `${nextLeft.toFixed(2)}%`;
+
+        const elUnder = document.elementFromPoint(me.clientX, me.clientY) as HTMLElement | null;
+        const overLane = elUnder?.closest<HTMLElement>('.gantt-drop-lane') || null;
+        wrap.querySelectorAll('.gantt-drop-lane').forEach((l) => l.classList.remove('drop-ok', 'drop-deny'));
+        if (overLane) {
+          curLaneEl = overLane;
+          const laneNode = overLane.dataset.nodeId || '';
+          const laneKind = overLane.dataset.laneKind || '';
+          const isGpu = bar.dataset.isGpu === '1';
+          const migratable = bar.dataset.migratable === '1';
+          const invalid = (laneKind === 'secondary' && (isGpu || !migratable)) || (laneKind === 'cpu' && isGpu) || (laneKind === 'gpu' && !isGpu);
+          overLane.classList.add(invalid ? 'drop-deny' : 'drop-ok');
+          const snapSec = me.altKey ? 60 : 300;
+          const rawStart = originTs + (nextLeft / 100) * windowSec;
+          const snappedStart = Math.round(rawStart / snapSec) * snapSec;
+          const nbMsg = snappedStart > nowTs + 60 ? `预约 ${fmtHM(snappedStart)} 启动` : '立即排队';
+          if (invalid) {
+            showHint(`⚠️ 无法拖入此泳道（GPU 任务不可迁移到 CPU/非 GPU 节点）`, true);
+          } else {
+            showHint(`松手：「${job.title}」→ ${laneNode}（${nbMsg}）`);
+          }
+        }
+      };
+
+      const onUp = async (ue: PointerEvent) => {
+        bar.releasePointerCapture(ue.pointerId);
+        bar.removeEventListener('pointermove', onMove);
+        bar.removeEventListener('pointerup', onUp);
+        bar.removeEventListener('pointercancel', onUp);
+        bar.classList.remove('dragging');
+        wrap.querySelectorAll('.gantt-drop-lane').forEach((l) => l.classList.remove('drop-ok', 'drop-deny'));
+        hideHint();
+
+        if (Math.abs(lastDeltaPx) < 4 && curLaneEl === bar.closest('.gantt-drop-lane')) {
+          bar.style.left = `${origLeftPct.toFixed(2)}%`;
+          bar.style.width = `${origWidthPct.toFixed(2)}%`;
+          return;
+        }
+
+        const step = ue.altKey ? 60 : 300;
+        if (isResize) {
+          const deltaSec = (lastDeltaPx / trackRect.width) * windowSec;
+          const nextDur = Math.max(60, Math.round((origDurSec + deltaSec) / step) * step);
+          if (nextDur === origDurSec) return;
+          const undo: GanttPlanItem[] = [
+            origEst != null
+              ? { job_id: job.id, estimated_duration_sec: origEst }
+              : { job_id: job.id, estimated_duration_sec: Math.round(origDurSec) },
+          ];
+          await opts.onCommitPlan(
+            [{ job_id: job.id, estimated_duration_sec: nextDur }],
+            undo,
+            `已调整「${job.title}」预估时长为 ${fmtShortDur(nextDur)}`,
+          );
+          return;
+        }
+
+        const laneNode = curLaneEl?.dataset.nodeId || origTarget;
+        const laneKind = curLaneEl?.dataset.laneKind || '';
+        const isGpu = bar.dataset.isGpu === '1';
+        const migratable = bar.dataset.migratable === '1';
+        if ((laneKind === 'secondary' && (isGpu || !migratable)) || (laneKind === 'cpu' && isGpu) || (laneKind === 'gpu' && !isGpu)) {
+          bar.style.left = `${origLeftPct.toFixed(2)}%`;
+          opts.onReject(`「${job.title}」不支持迁移到该泳道`);
+          return;
+        }
+
+        const curLeftPct = parseFloat(bar.style.left) || origLeftPct;
+        const rawStart = originTs + (curLeftPct / 100) * windowSec;
+        const snappedStart = Math.round(rawStart / step) * step;
+
+        const planItem: GanttPlanItem = { job_id: job.id };
+        const undoItem: GanttPlanItem = { job_id: job.id };
+        const descParts: string[] = [];
+
+        if (laneNode && laneNode !== origTarget) {
+          planItem.target_assigned = laneNode;
+          undoItem.target_assigned = origTarget;
+          descParts.push(`改派至 ${laneNode}`);
+        }
+
+        if (snappedStart > nowTs + 60) {
+          planItem.not_before = snappedStart;
+          planItem.queue_order = snappedStart;
+          undoItem.queue_order = origOrder;
+          if (origNotBefore != null) undoItem.not_before = origNotBefore;
+          else undoItem.clear_not_before = true;
+          descParts.push(`预约 ${fmtHM(snappedStart)} 启动`);
+        } else {
+          // Dropped near/before now -> clear delay and set front order if dragged left
+          if (origNotBefore != null) {
+            planItem.clear_not_before = true;
+            undoItem.not_before = origNotBefore;
+            descParts.push('取消延迟');
+          }
+          const newOrder = Math.max(1, rawStart);
+          if (Math.abs(newOrder - origOrder) > 10) {
+            planItem.queue_order = newOrder;
+            undoItem.queue_order = origOrder;
+            descParts.push('调整顺序');
+          }
+        }
+
+        if (descParts.length === 0) {
+          bar.style.left = `${origLeftPct.toFixed(2)}%`;
+          return;
+        }
+
+        await opts.onCommitPlan(
+          [planItem],
+          [undoItem],
+          `已将「${job.title}」${descParts.join('，')}`,
+        );
+      };
+
+      bar.addEventListener('pointermove', onMove);
+      bar.addEventListener('pointerup', onUp);
+      bar.addEventListener('pointercancel', onUp);
+    });
+  });
+}

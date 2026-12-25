@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "cluster-hub": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/cluster-hub-mcp"
+      ]
+    }
+  }
+}

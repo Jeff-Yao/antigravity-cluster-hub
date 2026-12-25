@@ -1,0 +1,978 @@
+from __future__ import annotations
+
+import asyncio
+import collections
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+from pathlib import Path
+from typing import Callable
+
+import httpx
+
+from cluster_hub.config import (
+    ClusterConfig,
+    ExternalWorkerConfig,
+    RemoteNodeConfig,
+    get_cluster_config,
+)
+from cluster_hub.models import ExternalActivity, GpuProcess, MetricPoint, NodeSnapshot
+from cluster_hub.session_resolver import translate_gpu_process_label
+
+
+def _parse_int(val: str, default: int = 0) -> int:
+    try:
+        return int(float(val.strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+def _parse_float(val: str, default: float = 0.0) -> float:
+    try:
+        return float(val.strip())
+    except (ValueError, TypeError):
+        return default
+
+
+def _read_proc_cmdline(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+        return text[:1024]
+    except OSError:
+        return ""
+
+
+def _read_proc_cwd(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return ""
+
+
+def _read_proc_pgid(pid: int) -> int | None:
+    try:
+        return os.getpgid(pid)
+    except OSError:
+        return None
+
+
+def _is_pid_managed(pid: int, managed_pgids: dict[int, str]) -> str | None:
+    """Return job_id if pid or its process group / ancestor matches a managed job PGID."""
+    if not managed_pgids:
+        return None
+    if pid in managed_pgids:
+        return managed_pgids[pid]
+    pgid = _read_proc_pgid(pid)
+    if pgid is not None and pgid in managed_pgids:
+        return managed_pgids[pgid]
+    cur = pid
+    for _ in range(8):
+        try:
+            stat_txt = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_txt.rfind(")")
+            if rparen == -1:
+                break
+            fields = stat_txt[rparen + 2 :].split()
+            ppid = int(fields[1])
+            if ppid <= 1 or ppid == cur:
+                break
+            if ppid in managed_pgids:
+                return managed_pgids[ppid]
+            ppgid = _read_proc_pgid(ppid)
+            if ppgid is not None and ppgid in managed_pgids:
+                return managed_pgids[ppgid]
+            cur = ppid
+        except (OSError, ValueError, IndexError):
+            break
+    return None
+
+
+def parse_nvidia_smi_gpu(stdout: str) -> dict[str, object]:
+    """Parse CSV output of nvidia-smi --query-gpu=..."""
+    line = next((ln.strip() for ln in stdout.splitlines() if ln.strip()), "")
+    if not line:
+        return {}
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 7:
+        return {}
+    return {
+        "gpu_name": parts[0],
+        "vram_total_mb": _parse_int(parts[1]),
+        "vram_used_mb": _parse_int(parts[2]),
+        "vram_free_mb": _parse_int(parts[3]),
+        "gpu_util_percent": _parse_float(parts[4]),
+        "gpu_temp_c": _parse_float(parts[5]),
+        "gpu_power_w": _parse_float(parts[6]),
+    }
+
+
+def parse_nvidia_smi_apps(
+    stdout: str,
+    managed_pgids: dict[int, str],
+    cmdline_fn: Callable[[int], str] = _read_proc_cmdline,
+    cwd_fn: Callable[[int], str] = _read_proc_cwd,
+    managed_fn: Callable[[int, dict[int, str]], str | None] = _is_pid_managed,
+    config: ClusterConfig | None = None,
+) -> tuple[list[GpuProcess], int]:
+    """Parse compute apps CSV and calculate total external (unmanaged) VRAM in MiB."""
+    procs: list[GpuProcess] = []
+    external_mb = 0
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        pid = _parse_int(parts[0])
+        proc_name = parts[1]
+        used_mb = _parse_int(parts[2])
+        if pid <= 0:
+            continue
+        job_id = managed_fn(pid, managed_pgids)
+        managed = job_id is not None
+        if not managed:
+            external_mb += used_mb
+        cmd = cmdline_fn(pid)
+        cwd = cwd_fn(pid)
+        raw_exe = (proc_name or "").strip().split()[0] if (proc_name or "").strip() else ""
+        short_name = Path(raw_exe).name[:40] if raw_exe else f"pid-{pid}"
+        full_cmd = cmd or proc_name
+        human_label, proj = translate_gpu_process_label(
+            short_name, full_cmd, cwd, managed=managed, job_id=job_id, config=config
+        )
+        procs.append(
+            GpuProcess(
+                pid=pid,
+                name=short_name,
+                cmdline=cmd,
+                used_vram_mb=used_mb,
+                managed=managed,
+                job_id=job_id,
+                human_label=human_label,
+                project_name=proj,
+            )
+        )
+    return procs, external_mb
+
+
+def probe_flock_holder(path: Path) -> dict[str, object] | None:
+    """Non-blocking probe of an flock file. Returns owner dict if currently locked by another process."""
+    if not path.exists():
+        return None
+    try:
+        fh = path.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            return None
+        except BlockingIOError:
+            raw = fh.read().strip()
+            info: dict[str, object] = {"lock_path": str(path)}
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        info.update(parsed)
+                except json.JSONDecodeError:
+                    info["raw"] = raw[:160]
+            return info
+    except OSError:
+        return None
+    finally:
+        fh.close()
+
+
+def format_lock_holder_label(
+    holder: dict[str, object] | None,
+    config: ClusterConfig | None = None,
+) -> str:
+    if not holder:
+        return ""
+    lock_path = str(holder.get("lock_path", ""))
+    task = str(holder.get("task") or holder.get("task_name") or "")
+    task_low = task.lower()
+    src = str(holder.get("source") or "").lower()
+    if src == "cluster-hub":
+        jid = str(holder.get("job_id") or "")
+        stitle = str(holder.get("session_title") or "")
+        return f"Cluster Hub 任务 {jid}" + (f" ({stitle})" if stitle else "")
+
+    cfg = config or get_cluster_config()
+    for w in cfg.external_workers:
+        if w.match_keywords and any(k.lower() in task_low for k in w.match_keywords):
+            return f"{w.human_title} ({task})" if task else w.human_title
+        if w.lock_glob:
+            base_hint = Path(w.lock_glob).name.split("*")[0].lower()
+            if base_hint and base_hint in lock_path.lower():
+                return f"{w.human_title} ({task})" if task else w.human_title
+
+    return f"外部 GPU 锁 ({Path(lock_path).name})" + (f" · {task[:48]}" if task else "")
+
+
+def parse_comfyui_queue(raw_json: str) -> tuple[int, int]:
+    try:
+        data = json.loads(raw_json)
+        running = len(data.get("queue_running") or [])
+        pending = len(data.get("queue_pending") or [])
+        return running, pending
+    except (ValueError, TypeError, AttributeError):
+        return 0, 0
+
+
+def _read_tail_lines(path: Path, n: int = 5) -> str:
+    if not path.exists():
+        return ""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-n:]).strip()
+    except OSError:
+        return ""
+
+
+def parse_mac_vm_stat(vm_stat_out: str, total_mem_bytes: int) -> tuple[int, int, int]:
+    """Compute (mem_total_mb, mem_used_mb, mem_available_mb) from macOS vm_stat."""
+    m_page = re.search(r"page size of (\d+) bytes", vm_stat_out)
+    page_size = int(m_page.group(1)) if m_page else 16384
+
+    def _pages(label: str) -> int:
+        m = re.search(rf"^{re.escape(label)}:\s+(\d+)\.", vm_stat_out, re.MULTILINE)
+        return int(m.group(1)) if m else 0
+
+    free_pages = _pages("Pages free")
+    inactive_pages = _pages("Pages inactive")
+    speculative_pages = _pages("Pages speculative")
+    available_bytes = (free_pages + inactive_pages + speculative_pages) * page_size
+    total_mb = max(0, total_mem_bytes // (1024 * 1024))
+    avail_mb = min(total_mb, max(0, available_bytes // (1024 * 1024)))
+    used_mb = max(0, total_mb - avail_mb)
+    return total_mb, used_mb, avail_mb
+
+
+def parse_mac_cpu(top_out: str) -> float | None:
+    m = re.search(r"CPU usage:\s+([\d.]+)%\s+user,\s+([\d.]+)%\s+sys,\s+([\d.]+)%\s+idle", top_out)
+    if not m:
+        return None
+    idle = float(m.group(3))
+    return round(max(0.0, min(100.0, 100.0 - idle)), 1)
+
+
+def parse_df_k(df_out: str, prefer_cached: bool = False) -> tuple[str, float, float, float] | None:
+    """Parse `df -k` output (Linux, macOS 9-col, and wrapped NAS BusyBox lines)."""
+    logical_lines: list[str] = []
+    pending_fs = ""
+    for raw in df_out.splitlines()[1:]:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("df:"):
+            continue
+        if pending_fs:
+            logical_lines.append(f"{pending_fs} {stripped}")
+            pending_fs = ""
+        elif len(stripped.split()) == 1:
+            pending_fs = stripped
+        else:
+            logical_lines.append(stripped)
+
+    best: tuple[str, float, float, float] | None = None
+    best_cached: tuple[str, float, float, float] | None = None
+    for line in logical_lines:
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        fs, total_k, used_k, avail_k = parts[0], parts[1], parts[2], parts[3]
+        mount = parts[-1]
+        if fs in ("tmpfs", "devtmpfs", "overlay", "shm", "cgroup", "cmfs") or mount.startswith("/dev"):
+            continue
+        if "/.qpkg/" in mount or "/overlay2/" in mount or "/docker/" in mount or mount.startswith("/share/external"):
+            continue
+        total = _parse_int(total_k)
+        used = _parse_int(used_k)
+        avail = _parse_int(avail_k)
+        if total <= 0:
+            continue
+        cand = (
+            mount,
+            round(total / (1024 * 1024), 1),
+            round(used / (1024 * 1024), 1),
+            round(avail / (1024 * 1024), 1),
+        )
+        if prefer_cached and mount.startswith("/share/CACHEDEV"):
+            if best_cached is None or cand[1] > best_cached[1] or (
+                cand[1] == best_cached[1] and len(cand[0]) < len(best_cached[0])
+            ):
+                best_cached = cand
+        if best is None or cand[1] > best[1] or (
+            cand[1] == best[1] and len(cand[0]) < len(best[0])
+        ):
+            best = cand
+    return best_cached or best
+
+
+def parse_ollama_ps(stdout: str) -> list[str]:
+    models: list[str] = []
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return models
+    for ln in lines[1:]:
+        name = ln.split()[0]
+        if name and name != "NAME":
+            models.append(name)
+    return models
+
+
+def _read_linux_cpu_times() -> tuple[int, int] | None:
+    try:
+        line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+        nums = [int(x) for x in line.split()[1:]]
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        total = sum(nums)
+        return total, idle
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _read_linux_mem() -> tuple[int, int, int]:
+    info: dict[str, int] = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                info[parts[0].rstrip(":")] = int(parts[1])
+    except OSError:
+        return 0, 0, 0
+    total_mb = info.get("MemTotal", 0) // 1024
+    avail_mb = info.get("MemAvailable", info.get("MemFree", 0)) // 1024
+    used_mb = max(0, total_mb - avail_mb)
+    return total_mb, used_mb, avail_mb
+
+
+def _run_cmd_sync(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return -1, "", "timeout"
+    except OSError as exc:
+        return -1, "", str(exc)
+
+
+class TelemetryCollector:
+    def __init__(
+        self,
+        get_managed_pgids: Callable[[], dict[int, str]],
+        config: ClusterConfig | None = None,
+    ) -> None:
+        self._get_managed_pgids = get_managed_pgids
+        self.config = config or get_cluster_config()
+        self._prev_cpu: tuple[int, int] | None = None
+
+        self._snapshots: dict[str, NodeSnapshot] = {
+            self.config.local_node.id: NodeSnapshot(
+                id=self.config.local_node.id,
+                label=self.config.local_node.label,
+                role=self.config.local_node.role,
+            )
+        }
+        for rn in self.config.remote_nodes:
+            self._snapshots[rn.id] = NodeSnapshot(id=rn.id, label=rn.label, role=rn.role)
+
+        self._external_activities: list[ExternalActivity] = []
+        self._gpu_lock_holder: dict[str, object] | None = None
+        self._histories: dict[str, collections.deque[MetricPoint]] = {
+            nid: collections.deque(maxlen=100) for nid in self.config.all_node_ids()
+        }
+        self._zombie_since: float | None = None
+        self._tasks: list[asyncio.Task[None]] = []
+        self._stop_event = asyncio.Event()
+        self._force_refresh = asyncio.Event()
+
+    def get_snapshot(self, node_id: str) -> NodeSnapshot:
+        if node_id in self._snapshots:
+            return self._snapshots[node_id].model_copy(deep=True)
+        # Alias support for legacy callers using "5080" / "mac"
+        if node_id == "5080":
+            return self._snapshots[self.config.local_node.id].model_copy(deep=True)
+        if node_id == "mac":
+            sec = self.config.secondary_compute_node()
+            if sec and sec.id in self._snapshots:
+                return self._snapshots[sec.id].model_copy(deep=True)
+        return NodeSnapshot(id=node_id, label=node_id, role="monitor", online=False)
+
+    def get_all_snapshots(self) -> list[NodeSnapshot]:
+        return [
+            self._snapshots[nid].model_copy(deep=True)
+            for nid in self.config.all_node_ids()
+            if nid in self._snapshots
+        ]
+
+    def get_external_activities(self) -> list[ExternalActivity]:
+        return [a.model_copy(deep=True) for a in self._external_activities]
+
+    def get_gpu_lock_holder(self) -> dict[str, object] | None:
+        return dict(self._gpu_lock_holder) if self._gpu_lock_holder else None
+
+    def trigger_refresh(self) -> None:
+        self._force_refresh.set()
+
+    async def poll_local_once(self) -> NodeSnapshot:
+        return await asyncio.to_thread(self._collect_local_sync)
+
+    async def poll_remote_once(self, rn: RemoteNodeConfig) -> NodeSnapshot:
+        if rn.platform == "macos":
+            return await asyncio.to_thread(self._collect_macos_sync, rn)
+        if rn.platform == "qnap":
+            return await asyncio.to_thread(self._collect_qnap_sync, rn)
+        return await asyncio.to_thread(self._collect_linux_remote_sync, rn)
+
+    def _probe_worker_lock(self, worker: ExternalWorkerConfig) -> dict[str, object] | None:
+        if not worker.lock_glob:
+            return None
+        for lp in sorted(glob.glob(worker.lock_glob)):
+            h = probe_flock_holder(Path(lp))
+            if h:
+                return h
+        return None
+
+    def _collect_external_activities_sync(
+        self, gpu_procs: list[GpuProcess]
+    ) -> tuple[list[ExternalActivity], dict[str, object] | None]:
+        activities: list[ExternalActivity] = []
+        workers = self.config.external_workers
+
+        unit_names = [w.service_name for w in workers if w.service_name]
+        svc_state: dict[str, str] = {}
+        if unit_names:
+            rc_u, out_u, _ = _run_cmd_sync(["systemctl", "--user", "is-active", *unit_names], timeout=2.0)
+            states_list = [ln.strip() for ln in out_u.splitlines() if ln.strip()]
+            for i, uname in enumerate(unit_names):
+                svc_state[uname] = states_list[i] if i < len(states_list) else ("unknown" if rc_u < 0 else "inactive")
+
+        lock_holders: list[dict[str, object]] = []
+        for pattern in self.config.shared_gpu_lock_globs:
+            for lp in sorted(glob.glob(pattern)):
+                h = probe_flock_holder(Path(lp))
+                if h:
+                    lock_holders.append(h)
+        for raw_path in self.config.extra_lock_paths:
+            h = probe_flock_holder(Path(raw_path))
+            if h:
+                lock_holders.append(h)
+
+        external_lock_holder: dict[str, object] | None = None
+        for h in lock_holders:
+            if str(h.get("source", "")).lower() != "cluster-hub":
+                external_lock_holder = h
+                break
+
+        for w in workers:
+            active_svc = svc_state.get(w.service_name) == "active" if w.service_name else False
+            holder = self._probe_worker_lock(w)
+            is_ext_locked = False
+            if holder and str(holder.get("source", "")).lower() != "cluster-hub":
+                task_str = str(holder.get("task", "")).lower()
+                if not w.match_keywords or any(k.lower() in task_str for k in w.match_keywords):
+                    is_ext_locked = True
+                elif w.source_kind == "local_webui" and not any(
+                    any(k.lower() in task_str for k in ow.match_keywords)
+                    for ow in workers
+                    if ow.id != w.id and ow.lock_glob == w.lock_glob and ow.source_kind == "cloud_web"
+                ):
+                    is_ext_locked = True
+
+            vram_mb = sum(
+                p.used_vram_mb
+                for p in gpu_procs
+                if any(k.lower() in p.human_label.lower() for k in w.match_keywords)
+            )
+            direction = w.direction or f"{self.config.host_label(w.source_host)} → {self.config.host_label(w.node_id)}"
+
+            if w.is_comfyui and w.queue_url:
+                comfy_run, comfy_pend = 0, 0
+                if active_svc:
+                    try:
+                        with httpx.Client(timeout=1.0, trust_env=False) as client:
+                            r = client.get(w.queue_url)
+                        if r.status_code == 200:
+                            comfy_run, comfy_pend = parse_comfyui_queue(r.text)
+                    except httpx.HTTPError:
+                        pass
+                detail = (
+                    f"运行 {comfy_run} · 排队 {comfy_pend}"
+                    if (comfy_run or comfy_pend)
+                    else (w.idle_hint if active_svc else w.stopped_hint)
+                )
+                status = "active" if comfy_run else ("queued" if comfy_pend else ("idle" if active_svc else "stopped"))
+                activities.append(
+                    ExternalActivity(
+                        id=w.id,
+                        source_kind=w.source_kind,
+                        source_host=w.source_host if w.source_host in ("5080", "mac", "laptop", "public_cloud") else "5080",
+                        direction=direction,
+                        human_title=w.human_title,
+                        detail=detail,
+                        node_id=w.node_id,
+                        vram_mb=vram_mb,
+                        status=status,
+                        can_control=w.can_control,
+                        service_name=w.service_name,
+                        queue_running=comfy_run,
+                        queue_pending=comfy_pend,
+                    )
+                )
+                continue
+
+            if is_ext_locked and holder:
+                task_lbl = str(holder.get("task", ""))
+                detail = f"{w.active_hint}: {task_lbl}" if task_lbl else w.active_hint
+                status = "active"
+            elif active_svc:
+                tail = _read_tail_lines(Path(w.log_path), 3) if w.log_path else ""
+                detail = tail.splitlines()[-1][:140] if tail else w.idle_hint
+                status = "idle"
+            else:
+                detail = w.stopped_hint
+                status = "stopped"
+
+            activities.append(
+                ExternalActivity(
+                    id=w.id,
+                    source_kind=w.source_kind,
+                    source_host=w.source_host if w.source_host in ("5080", "mac", "laptop", "public_cloud") else "5080",
+                    direction=direction,
+                    human_title=w.human_title,
+                    detail=detail,
+                    node_id=w.node_id,
+                    vram_mb=vram_mb,
+                    status=status,
+                    can_control=w.can_control,
+                    service_name=w.service_name,
+                )
+            )
+
+        excluded_kws = self.config.excluded_activity_labels()
+        seen_proj: set[str] = set()
+        local_id = self.config.local_node.id
+        local_lbl = self.config.host_label(local_id)
+        for p in gpu_procs:
+            if p.managed or p.used_vram_mb < 300:
+                continue
+            if any(k.lower() in p.human_label.lower() for k in excluded_kws if k):
+                continue
+            key = p.human_label or p.project_name or p.name
+            if key in seen_proj:
+                continue
+            seen_proj.add(key)
+            activities.append(
+                ExternalActivity(
+                    id=f"ext-proc-{p.pid}",
+                    source_kind="manual_cli",
+                    source_host="5080" if local_id == "5080" else "5080",
+                    direction=f"手动终端 → {local_lbl}",
+                    human_title=p.human_label or f"外部进程 ({p.name})",
+                    detail=f"PID {p.pid} · 占用显存 {p.used_vram_mb} MiB",
+                    node_id=local_id,
+                    vram_mb=p.used_vram_mb,
+                    status="active",
+                    can_control=False,
+                )
+            )
+
+        return activities, external_lock_holder
+
+    def _collect_local_sync(self) -> NodeSnapshot:
+        now = time.time()
+        local_cfg = self.config.local_node
+        snap = NodeSnapshot(
+            id=local_cfg.id,
+            label=local_cfg.label,
+            role=local_cfg.role,
+            online=True,
+            hostname=socket.gethostname(),
+            updated_at=now,
+        )
+        cur_cpu = _read_linux_cpu_times()
+        if cur_cpu and self._prev_cpu:
+            dt = cur_cpu[0] - self._prev_cpu[0]
+            di = cur_cpu[1] - self._prev_cpu[1]
+            if dt > 0:
+                snap.cpu_percent = round(max(0.0, min(100.0, 100.0 * (dt - di) / dt)), 1)
+        self._prev_cpu = cur_cpu
+
+        mem_total, mem_used, mem_avail = _read_linux_mem()
+        snap.mem_total_mb = mem_total
+        snap.mem_used_mb = mem_used
+        snap.mem_available_mb = mem_avail
+
+        try:
+            du = shutil.disk_usage(local_cfg.disk_mount or "/")
+            snap.disk_mount = local_cfg.disk_mount or "/"
+            snap.disk_total_gb = round(du.total / (1024**3), 1)
+            snap.disk_used_gb = round(du.used / (1024**3), 1)
+            snap.disk_free_gb = round(du.free / (1024**3), 1)
+        except OSError:
+            pass
+
+        rc, out, err = _run_cmd_sync(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=3.0,
+        )
+        if rc == 0:
+            parsed = parse_nvidia_smi_gpu(out)
+            if parsed:
+                snap.gpu_name = str(parsed["gpu_name"])
+                snap.vram_total_mb = int(parsed["vram_total_mb"])
+                snap.vram_used_mb = int(parsed["vram_used_mb"])
+                snap.vram_free_mb = int(parsed["vram_free_mb"])
+                snap.gpu_util_percent = float(parsed["gpu_util_percent"])
+                snap.gpu_temp_c = float(parsed["gpu_temp_c"])
+                snap.gpu_power_w = float(parsed["gpu_power_w"])
+                snap.chip = snap.gpu_name
+        else:
+            snap.error = f"nvidia-smi failed: {err.strip()[:120]}"
+
+        rc_p, out_p, _ = _run_cmd_sync(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,process_name,used_gpu_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=3.0,
+        )
+        if rc_p == 0:
+            managed_pgids = self._get_managed_pgids()
+            procs, external_mb = parse_nvidia_smi_apps(out_p, managed_pgids, config=self.config)
+            snap.gpu_processes = procs
+            snap.external_vram_mb = external_mb
+
+        acts, lock_holder = self._collect_external_activities_sync(snap.gpu_processes)
+        remote_acts = [a for a in self._external_activities if a.node_id != local_cfg.id]
+        self._external_activities = acts + remote_acts
+        self._gpu_lock_holder = lock_holder
+        if lock_holder:
+            snap.extra["gpu_lock_holder"] = lock_holder
+
+        self._record_primary_health(snap, now)
+        self._snapshots[local_cfg.id] = snap
+        return snap
+
+    def _record_node_history(self, node_id: str, snap: NodeSnapshot, now: float) -> MetricPoint:
+        """Append a telemetry point for any node and expose the latest 60 points."""
+        vram_pct = 0.0
+        if snap.vram_total_mb and snap.vram_total_mb > 0 and snap.vram_used_mb is not None:
+            vram_pct = round(max(0.0, min(100.0, 100.0 * snap.vram_used_mb / snap.vram_total_mb)), 1)
+        gpu_util = round(float(snap.gpu_util_percent or 0.0), 1)
+        cpu_pct = round(max(0.0, min(100.0, float(snap.cpu_percent or 0.0))), 1)
+        mem_pct = 0.0
+        if snap.mem_total_mb and snap.mem_total_mb > 0 and snap.mem_used_mb is not None:
+            mem_pct = round(max(0.0, min(100.0, 100.0 * snap.mem_used_mb / snap.mem_total_mb)), 1)
+        pt = MetricPoint(
+            ts=now,
+            vram_pct=vram_pct,
+            gpu_util=gpu_util,
+            ext_vram_mb=int(snap.external_vram_mb or 0),
+            cpu_pct=cpu_pct,
+            mem_pct=mem_pct,
+        )
+        dq = self._histories.setdefault(node_id, collections.deque(maxlen=100))
+        dq.append(pt)
+        snap.history = list(dq)[-60:]
+        return pt
+
+    def _record_primary_health(self, snap: NodeSnapshot, now: float) -> None:
+        """Append primary GPU node telemetry point and evaluate sustained idle-VRAM zombie warning."""
+        pt = self._record_node_history(snap.id, snap, now)
+        gpu_util = pt.gpu_util
+
+        has_managed_gpu = any(p.managed for p in snap.gpu_processes)
+        is_zombie_state = (
+            not has_managed_gpu
+            and (snap.external_vram_mb or 0) >= 4096
+            and gpu_util <= 3.0
+        )
+        if is_zombie_state:
+            if self._zombie_since is None:
+                self._zombie_since = now
+            idle_sec = now - self._zombie_since
+            if idle_sec >= 180.0:
+                top_ext = sorted(
+                    (p for p in snap.gpu_processes if not p.managed and p.used_vram_mb > 0),
+                    key=lambda p: p.used_vram_mb,
+                    reverse=True,
+                )
+                top_lbl = top_ext[0].human_label if top_ext else "外部进程"
+                mins = int(idle_sec // 60)
+                snap.zombie_warning = (
+                    f"疑似僵尸占卡：{top_lbl} 等占用 {snap.external_vram_mb / 1024:.1f}GB 显存，"
+                    f"但 GPU 利用率连续 {mins} 分钟 ≤ 3%，可检查是否残留模型缓存"
+                )
+        else:
+            self._zombie_since = None
+            snap.zombie_warning = ""
+
+    def _parse_sections(self, out: str) -> dict[str, list[str]]:
+        sections: dict[str, list[str]] = {}
+        cur = ""
+        for ln in out.splitlines():
+            if ln.startswith("__") and ln.endswith("__"):
+                cur = ln
+                sections[cur] = []
+            elif cur:
+                sections[cur].append(ln)
+        return sections
+
+    def _collect_macos_sync(self, rn: RemoteNodeConfig) -> NodeSnapshot:
+        now = time.time()
+        script = (
+            'echo "__HOST__"; hostname; '
+            'echo "__CHIP__"; sysctl -n machdep.cpu.brand_string; '
+            'echo "__MEMBYTES__"; sysctl -n hw.memsize; '
+            'echo "__VMSTAT__"; vm_stat; '
+            'echo "__TOP__"; top -l 1 -n 0 | grep "CPU usage"; '
+            f'echo "__DF__"; df -k {rn.disk_mount or "/"}; '
+            'echo "__OLLAMA__"; (command -v ollama >/dev/null 2>&1 || [ -x /opt/homebrew/bin/ollama ]) '
+            '&& /opt/homebrew/bin/ollama ps 2>/dev/null || true'
+        )
+        rc, out, err = _run_cmd_sync(
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=2",
+                "-o",
+                "ServerAliveInterval=2",
+                "-o",
+                "ServerAliveCountMax=1",
+                rn.ssh_host,
+                script,
+            ],
+            timeout=6.0,
+        )
+        if rc != 0:
+            snap = NodeSnapshot(
+                id=rn.id,
+                label=rn.label,
+                role=rn.role,
+                online=False,
+                updated_at=now,
+                error=err.strip()[:120] or "SSH unreachable",
+            )
+            self._snapshots[rn.id] = snap
+            return snap
+
+        sections = self._parse_sections(out)
+        host = "\n".join(sections.get("__HOST__", [])).strip()
+        chip = "\n".join(sections.get("__CHIP__", [])).strip()
+        mem_bytes = _parse_int("\n".join(sections.get("__MEMBYTES__", [])).strip())
+        mem_total, mem_used, mem_avail = parse_mac_vm_stat("\n".join(sections.get("__VMSTAT__", [])), mem_bytes)
+        cpu_pct = parse_mac_cpu("\n".join(sections.get("__TOP__", [])))
+        df_info = parse_df_k("\n".join(sections.get("__DF__", [])))
+        ollama_models = parse_ollama_ps("\n".join(sections.get("__OLLAMA__", [])))
+
+        snap = NodeSnapshot(
+            id=rn.id,
+            label=rn.label,
+            role=rn.role,
+            online=True,
+            hostname=host or rn.ssh_host,
+            chip=chip,
+            cpu_percent=cpu_pct,
+            mem_total_mb=mem_total,
+            mem_used_mb=mem_used,
+            mem_available_mb=mem_avail,
+            ollama_models=ollama_models,
+            updated_at=now,
+        )
+        if df_info:
+            snap.disk_mount, snap.disk_total_gb, snap.disk_used_gb, snap.disk_free_gb = df_info
+        self._record_node_history(rn.id, snap, now)
+        self._snapshots[rn.id] = snap
+
+        non_node_acts = [a for a in self._external_activities if a.node_id != rn.id]
+        if ollama_models:
+            non_node_acts.append(
+                ExternalActivity(
+                    id=f"ext-{rn.id}-ollama",
+                    source_kind="mac_service",
+                    source_host="mac",
+                    direction=f"{self.config.host_label(rn.id)} 服务 → {self.config.host_label(rn.id)}",
+                    human_title=f"{rn.label} Ollama 本地推理",
+                    detail=f"已加载模型: {', '.join(ollama_models)}",
+                    node_id=rn.id,
+                    status="active",
+                    can_control=False,
+                )
+            )
+        self._external_activities = non_node_acts
+        return snap
+
+    def _collect_linux_remote_sync(self, rn: RemoteNodeConfig) -> NodeSnapshot:
+        now = time.time()
+        script = (
+            'echo "__HOST__"; hostname; '
+            'echo "__MEM__"; free -m 2>/dev/null | awk "/Mem:/ {print \\$2, \\$3, \\$7}"; '
+            'echo "__LOAD__"; cut -d" " -f1 /proc/loadavg 2>/dev/null || true; '
+            'echo "__NPROC__"; nproc 2>/dev/null || echo 1; '
+            f'echo "__DF__"; df -k {rn.disk_mount or "/"} 2>/dev/null || true'
+        )
+        rc, out, err = _run_cmd_sync(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", rn.ssh_host, script],
+            timeout=4.0,
+        )
+        if rc != 0:
+            snap = NodeSnapshot(
+                id=rn.id,
+                label=rn.label,
+                role=rn.role,
+                online=False,
+                updated_at=now,
+                error=err.strip()[:100] or "Offline",
+            )
+            self._snapshots[rn.id] = snap
+            return snap
+
+        sections = self._parse_sections(out)
+        host = "\n".join(sections.get("__HOST__", [])).strip()
+        snap = NodeSnapshot(
+            id=rn.id,
+            label=rn.label,
+            role=rn.role,
+            online=True,
+            hostname=host or rn.fallback_hostname or rn.ssh_host,
+            updated_at=now,
+        )
+        mem_parts = "\n".join(sections.get("__MEM__", [])).split()
+        if len(mem_parts) >= 3:
+            snap.mem_total_mb = _parse_int(mem_parts[0])
+            snap.mem_used_mb = _parse_int(mem_parts[1])
+            snap.mem_available_mb = _parse_int(mem_parts[2])
+        load1 = _parse_float("\n".join(sections.get("__LOAD__", [])).strip())
+        nproc = max(1, _parse_int("\n".join(sections.get("__NPROC__", [])).strip(), 1))
+        snap.cpu_percent = round(min(100.0, 100.0 * load1 / nproc), 1)
+        df_info = parse_df_k("\n".join(sections.get("__DF__", [])))
+        if df_info:
+            snap.disk_mount, snap.disk_total_gb, snap.disk_used_gb, snap.disk_free_gb = df_info
+        self._record_node_history(rn.id, snap, now)
+        self._snapshots[rn.id] = snap
+        return snap
+
+    def _collect_qnap_sync(self, rn: RemoteNodeConfig) -> NodeSnapshot:
+        now = time.time()
+        script = (
+            'echo "__HOST__"; hostname; '
+            'echo "__UNAME__"; uname -m; '
+            'echo "__LOAD__"; cut -d" " -f1 /proc/loadavg 2>/dev/null || true; '
+            'echo "__NPROC__"; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1; '
+            'echo "__DF__"; df -k 2>/dev/null || true; '
+            'echo "__MEM__"; free -m 2>/dev/null | awk "/Mem:/ {print \\$2, \\$3, \\$7}" || true'
+        )
+        rc, out, err = _run_cmd_sync(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", rn.ssh_host, script],
+            timeout=5.0,
+        )
+        if rc != 0:
+            snap = NodeSnapshot(
+                id=rn.id,
+                label=rn.label,
+                role=rn.role,
+                online=False,
+                updated_at=now,
+                error=err.strip()[:100] or "SSH unreachable",
+            )
+            self._snapshots[rn.id] = snap
+            return snap
+
+        sections = self._parse_sections(out)
+        snap = NodeSnapshot(
+            id=rn.id,
+            label=rn.label,
+            role=rn.role,
+            online=True,
+            hostname="\n".join(sections.get("__HOST__", [])).strip() or rn.fallback_hostname or rn.ssh_host,
+            chip="\n".join(sections.get("__UNAME__", [])).strip(),
+            updated_at=now,
+        )
+        load_raw = "\n".join(sections.get("__LOAD__", [])).strip()
+        if load_raw:
+            load1 = _parse_float(load_raw)
+            nproc = max(1, _parse_int("\n".join(sections.get("__NPROC__", [])).strip(), 1))
+            snap.cpu_percent = round(min(100.0, 100.0 * load1 / nproc), 1)
+        df_info = parse_df_k("\n".join(sections.get("__DF__", [])), prefer_cached=rn.prefer_cached_disk)
+        if df_info:
+            snap.disk_mount, snap.disk_total_gb, snap.disk_used_gb, snap.disk_free_gb = df_info
+        mem_parts = "\n".join(sections.get("__MEM__", [])).split()
+        if len(mem_parts) >= 2:
+            snap.mem_total_mb = _parse_int(mem_parts[0])
+            snap.mem_used_mb = _parse_int(mem_parts[1])
+            snap.mem_available_mb = (
+                _parse_int(mem_parts[2])
+                if len(mem_parts) >= 3
+                else max(0, snap.mem_total_mb - snap.mem_used_mb)
+            )
+        self._record_node_history(rn.id, snap, now)
+        self._snapshots[rn.id] = snap
+        return snap
+
+    async def _sleep_or_refresh(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    async def _loop_local(self) -> None:
+        while not self._stop_event.is_set():
+            await self.poll_local_once()
+            await self._sleep_or_refresh(3.0)
+
+    async def _loop_remote(self, rn: RemoteNodeConfig) -> None:
+        while not self._stop_event.is_set():
+            snap = await self.poll_remote_once(rn)
+            await self._sleep_or_refresh(rn.poll_interval_sec if snap.online else rn.offline_poll_interval_sec)
+
+    async def _refresh_watcher(self) -> None:
+        while not self._stop_event.is_set():
+            await self._force_refresh.wait()
+            self._force_refresh.clear()
+            coros = [self.poll_local_once()] + [self.poll_remote_once(rn) for rn in self.config.remote_nodes]
+            await asyncio.gather(*coros, return_exceptions=True)
+
+    def start(self) -> None:
+        if self._tasks:
+            return
+        self._stop_event.clear()
+        self._tasks = [
+            asyncio.create_task(self._loop_local(), name=f"telemetry-{self.config.local_node.id}"),
+            *[
+                asyncio.create_task(self._loop_remote(rn), name=f"telemetry-{rn.id}")
+                for rn in self.config.remote_nodes
+            ],
+            asyncio.create_task(self._refresh_watcher(), name="telemetry-refresh"),
+        ]
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        for t in self._tasks:
+            t.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()

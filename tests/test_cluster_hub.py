@@ -1,0 +1,705 @@
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cluster_hub.config import ClusterConfig, ExternalWorkerConfig, LocalNodeConfig, ProcessLabelRule
+from cluster_hub.daemon import create_app
+from cluster_hub.db import ClusterDB
+from cluster_hub.estimator import compute_duration_signature, project_cluster_schedule
+from cluster_hub.models import GpuProcess, NodeSnapshot, SchedulePlanItem, SubmitJobRequest
+from cluster_hub.progress import parse_progress_from_log
+from cluster_hub.scheduler import ClusterScheduler, acquire_shared_gpu_lock, compute_recommendations
+from cluster_hub.session_resolver import (
+    format_direction,
+    infer_project_from_path,
+    translate_gpu_process_label,
+)
+from cluster_hub.telemetry import (
+    TelemetryCollector,
+    parse_comfyui_queue,
+    parse_df_k,
+    parse_mac_cpu,
+    parse_mac_vm_stat,
+    parse_nvidia_smi_apps,
+    parse_nvidia_smi_gpu,
+    parse_ollama_ps,
+    probe_flock_holder,
+)
+
+
+def _sample_config() -> ClusterConfig:
+    return ClusterConfig(
+        allowed_cidrs=["127.0.0.0/8", "::1/128", "192.168.10.0/24", "100.64.0.0/10"],
+        local_node=LocalNodeConfig(id="5080", label="Primary GPU", role="compute", disk_mount="/", cpu_slots=2),
+        host_labels={"5080": "5080", "mac": "Mac", "public_cloud": "公有云"},
+        shared_gpu_lock_globs=["/tmp/mock_gpu_*.lock"],
+        external_workers=[
+            ExternalWorkerConfig(
+                id="ext-cloud-a",
+                service_name="cloud-a-worker.service",
+                human_title="Cloud A Worker",
+                source_kind="cloud_web",
+                source_host="public_cloud",
+                direction="公有云 → 5080",
+                node_id="5080",
+                can_control=True,
+                match_keywords=["cloud_a", "Cloud A"],
+            ),
+            ExternalWorkerConfig(
+                id="ext-cloud-b",
+                service_name="cloud-b-worker.service",
+                human_title="Cloud B Worker",
+                source_kind="cloud_web",
+                source_host="public_cloud",
+                direction="公有云 → 5080",
+                node_id="5080",
+                can_control=True,
+                match_keywords=["cloud_b", "Cloud B"],
+            ),
+        ],
+        process_label_rules=[
+            ProcessLabelRule(
+                keywords=["cloud_a", "gpu_worker.py"],
+                cwd_keywords=["demo-tryon"],
+                label="☁️ Cloud A Worker",
+                default_project="DemoTryOn",
+                exclude_from_activity=True,
+            ),
+            ProcessLabelRule(
+                keywords=["studio.worker.daemon"],
+                cwd_keywords=["demo-dag"],
+                label="☁️ Cloud B Worker",
+                default_project="DemoDAG",
+                exclude_from_activity=True,
+            ),
+            ProcessLabelRule(
+                keywords=["browser-profile"],
+                label="🎞️ Web Browser Render",
+                default_project="WebRender",
+                exclude_from_activity=False,
+            ),
+        ],
+        enable_conversation_tags=False,
+    )
+
+
+class FakeTelemetry:
+    def __init__(self, snap_5080: NodeSnapshot, snap_mac: NodeSnapshot) -> None:
+        self.snaps = {"5080": snap_5080, "mac": snap_mac}
+        self.lock_holder: dict[str, object] | None = None
+
+    def get_snapshot(self, node_id: str) -> NodeSnapshot:
+        return self.snaps[node_id].model_copy(deep=True)
+
+    def get_gpu_lock_holder(self) -> dict[str, object] | None:
+        return dict(self.lock_holder) if self.lock_holder else None
+
+
+def test_parsers() -> None:
+    gpu = parse_nvidia_smi_gpu("NVIDIA GeForce RTX 5080, 16303, 4200, 12103, 35, 58, 120.5")
+    assert gpu["gpu_name"] == "NVIDIA GeForce RTX 5080"
+    assert gpu["vram_total_mb"] == 16303
+    assert gpu["vram_free_mb"] == 12103
+    assert gpu["gpu_power_w"] == 120.5
+
+    apps_out = "111, /usr/bin/python3, 4500\n222, /usr/bin/python3, 1200\n"
+    procs, ext_mb = parse_nvidia_smi_apps(
+        apps_out,
+        managed_pgids={222: "job-abc"},
+        cmdline_fn=lambda pid: "python3 comfyui main.py --port 8188" if pid == 111 else "python3 train.py",
+        cwd_fn=lambda pid: "/home/demo/ComfyUI" if pid == 111 else "/home/demo/projects/Gaosi",
+        managed_fn=lambda pid, m: m.get(pid),
+        config=_sample_config(),
+    )
+    assert len(procs) == 2
+    assert ext_mb == 4500
+    assert "ComfyUI" in procs[0].human_label
+    assert procs[1].managed is True
+
+    vm_out = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                                     10000.\n"
+        "Pages active:                                  200000.\n"
+        "Pages inactive:                                200000.\n"
+        "Pages speculative:                              10000.\n"
+    )
+    total, used, avail = parse_mac_vm_stat(vm_out, 16 * 1024**3)
+    assert total == 16384
+    assert avail == (220000 * 16384) // (1024 * 1024)
+    assert used == total - avail
+
+    assert parse_mac_cpu("CPU usage: 10.5% user, 14.5% sys, 75.0% idle") == 25.0
+
+    df_out = (
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+        "tmpfs 16384 0 16384 0% /share\n"
+        "/dev/mapper/cachedev1\n"
+        "  10737418240 2147483648 8589934592 20% /share/CACHEDEV1_DATA\n"
+        "overlay 10737418240 2147483648 8589934592 20% /share/CACHEDEV1_DATA/.qpkg/container-station/system-docker/overlay2/abc/merged\n"
+        "cmfs 19913328 200 19913128 0% /share/external/.cm/1000/abc\n"
+    )
+    mount, t_gb, _, f_gb = parse_df_k(df_out, prefer_cached=True)
+    assert mount == "/share/CACHEDEV1_DATA"
+    assert t_gb == 10240.0
+    assert f_gb == 8192.0
+
+    mac_df = (
+        "Filesystem 1024-blocks Used Available Capacity iused ifree %iused Mounted on\n"
+        "/dev/disk3s1s1 1953280000 1048576000 804704000 57% 458735 4294508544 0% /\n"
+    )
+    m_mount, m_tot, _, _ = parse_df_k(mac_df)
+    assert m_mount == "/"
+    assert m_tot > 1800.0
+
+    assert parse_ollama_ps("NAME ID SIZE PROCESSOR\nqwen2.5:7b abc 4.7 GB 100% GPU\n") == ["qwen2.5:7b"]
+    assert parse_comfyui_queue('{"queue_running":[1],"queue_pending":[2,3]}') == (1, 2)
+
+
+def test_session_resolver_and_semantic_labels() -> None:
+    cfg = _sample_config()
+    assert infer_project_from_path("/home/demo/projects/Demo-TryOn/main", cfg) == "Demo-TryOn"
+    assert infer_project_from_path("/Users/demo/projects/AICAD-v2", cfg) == "AICAD-v2"
+    assert infer_project_from_path("/home/demo/projects/gpu-compute/robotics/ASPIRE", cfg) == "ASPIRE"
+    assert format_direction("antigravity_session", "mac", "5080", cfg) == "Mac 会话 → 5080"
+    assert format_direction("antigravity_session", "5080", "mac", cfg) == "5080 会话 → Mac"
+    assert format_direction("cloud_web", "public_cloud", "5080", cfg) == "公有云 → 5080"
+
+    lbl, proj = translate_gpu_process_label("python3", "python3 worker/gpu_worker.py", "/home/demo/projects/demo-tryon/main", config=cfg)
+    assert "Cloud A" in lbl and proj == "demo-tryon"
+    lbl2, proj2 = translate_gpu_process_label("python3", "python3 -m studio.worker.daemon", "/home/demo/projects/demo-dag", config=cfg)
+    assert "Cloud B" in lbl2 and proj2 == "demo-dag"
+
+    long_chrome = (
+        "chrome --type=gpu-process --gpu-preferences=YAAAAAAAAAcGAACDAAAAAAAAAAAAAAAGAAAA "
+        "--shared-files --metrics-shmem-handle=4 --user-data-dir=/home/demo/.config/browser-profile"
+    )
+    apps_long = f"333, {long_chrome}, 85\n444, /opt/google/chrome/chrome --type=gpu-process --gpu-preferences=ZZZZ, 80\n"
+    procs_long, ext_long = parse_nvidia_smi_apps(
+        apps_long,
+        managed_pgids={},
+        cmdline_fn=lambda pid: "" if pid == 333 else "/opt/google/chrome/chrome --type=gpu-process --gpu-preferences=ZZZZ",
+        cwd_fn=lambda pid: "",
+        managed_fn=lambda pid, m: None,
+        config=cfg,
+    )
+    assert ext_long == 165
+    assert procs_long[0].human_label == "🎞️ Web Browser Render"
+    assert procs_long[1].human_label == "🌐 Chrome 浏览器渲染"
+    for p in procs_long:
+        assert "--gpu-preferences" not in p.human_label
+        assert len(p.human_label) < 32
+        assert len(p.name) <= 40
+
+
+def test_v1_to_v3_migration_and_list_order_consistency(tmp_path: Path) -> None:
+    db_file = tmp_path / "cluster_hub.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        """
+        CREATE TABLE jobs (
+            id TEXT PRIMARY KEY, title TEXT, command TEXT, cwd TEXT,
+            target_requested TEXT, target_assigned TEXT, job_type TEXT,
+            vram_gb REAL, allow_shared INTEGER, priority INTEGER,
+            sync_dir TEXT, session_label TEXT, status TEXT, block_reason TEXT,
+            pid INTEGER, remote_pid INTEGER, exit_code INTEGER, log_path TEXT,
+            created_at REAL, started_at REAL, finished_at REAL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO jobs VALUES ('job-old','old-task','echo old','/home/demo/projects/Gaosi','5080','5080','gpu',4,0,50,'','s1','queued','',NULL,NULL,NULL,'',100.0,NULL,NULL)"
+    )
+    conn.commit()
+    conn.close()
+
+    db = ClusterDB(tmp_path)
+    migrated = db.get_job("job-old")
+    assert migrated is not None
+    assert migrated.project_name == "Gaosi"
+    assert migrated.tier == 2
+    assert migrated.queue_order == 100.0
+
+    # L-1 regression: list_jobs() pending order must match scheduler get_pending_jobs() (FIFO)
+    p2_a = db.create_job(SubmitJobRequest(title="p2-first", command="echo a", tier=2, priority=50, job_type="gpu", vram_gb=4))
+    time.sleep(0.005)
+    p2_b = db.create_job(SubmitJobRequest(title="p2-second", command="echo b", tier=2, priority=50, job_type="gpu", vram_gb=4))
+    p0 = db.create_job(SubmitJobRequest(title="p0", command="echo 0", tier=0, priority=10, job_type="gpu", vram_gb=4))
+
+    sched_ids = [j.id for j in db.get_pending_jobs()]
+    list_pending_ids = [j.id for j in db.list_jobs(status="queued")]
+    assert sched_ids == list_pending_ids
+    assert sched_ids[0] == p0.id
+    assert sched_ids.index(p2_a.id) < sched_ids.index(p2_b.id)
+
+    assert db.try_claim_job(p0.id, "5080") is True
+    assert db.recover_stale_running() == 1
+    assert db.get_job(p0.id).status == "failed"
+
+
+def test_duration_ema_and_projection(tmp_path: Path) -> None:
+    db = ClusterDB(tmp_path)
+    sig = compute_duration_signature("MyProj", "gpu", "python3 /abs/path/train.py --epochs=10 20261225_120000")
+    assert "train.py" in sig and "20261225" not in sig
+
+    s1 = db.record_duration_sample(sig, "5080", 600.0)
+    assert s1 and s1["ema_sec"] == 600.0 and s1["sample_count"] == 1
+    s2 = db.record_duration_sample(sig, "5080", 1000.0)
+    assert s2 and s2["sample_count"] == 2
+    assert abs(s2["ema_sec"] - (0.65 * 600.0 + 0.35 * 1000.0)) < 0.2
+
+    j1 = db.create_job(SubmitJobRequest(title="gpu-1", command="python3 /abs/path/train.py --epochs=10 20261226_090000", project_name="MyProj", target="5080", job_type="gpu", vram_gb=4))
+    j2 = db.create_job(SubmitJobRequest(title="gpu-2", command="python3 /abs/path/train.py --epochs=10", project_name="MyProj", target="5080", job_type="gpu", vram_gb=4, estimated_duration_sec=1200))
+    now = 10000.0
+    projected = project_cluster_schedule(
+        jobs=[j1, j2],
+        nodes=[
+            NodeSnapshot(id="5080", label="5080", role="compute", online=True),
+            NodeSnapshot(id="mac", label="mac", role="compute", online=True),
+        ],
+        stats_map=db.get_all_duration_stats(),
+        settings={"mac_max_concurrency": "2"},
+        now=now,
+    )
+    by_id = {j.id: j for j in projected}
+    assert by_id[j1.id].eta_confidence == "history_ema"
+    assert by_id[j1.id].projected_duration_sec == 740
+    assert by_id[j1.id].projected_start_at == now
+    assert by_id[j2.id].eta_confidence == "user_override"
+    assert by_id[j2.id].projected_start_at == now + 740
+    assert by_id[j2.id].projected_end_at == now + 740 + 1200
+
+
+@pytest.mark.asyncio
+async def test_not_before_allows_backfill(tmp_path: Path) -> None:
+    db = ClusterDB(tmp_path)
+    delayed = db.create_job(
+        SubmitJobRequest(
+            title="delayed-cpu",
+            command="echo later",
+            target="mac",
+            job_type="cpu",
+            vram_gb=0,
+            tier=0,
+            not_before=time.time() + 3600,
+        )
+    )
+    ready = db.create_job(
+        SubmitJobRequest(
+            title="ready-cpu",
+            command="echo now",
+            target="mac",
+            job_type="cpu",
+            vram_gb=0,
+            tier=2,
+        )
+    )
+    tel = FakeTelemetry(
+        NodeSnapshot(id="5080", label="5080", role="compute", online=True, vram_total_mb=16303, vram_free_mb=15000),
+        NodeSnapshot(id="mac", label="mac", role="compute", online=True, mem_available_mb=8000),
+    )
+    sched = ClusterScheduler(db, tel)  # type: ignore[arg-type]
+    # Prevent actual SSH launch in unit test by stubbing _run_mac_job
+    claimed_ids: list[str] = []
+
+    async def fake_mac_run(job):
+        claimed_ids.append(job.id)
+
+    sched._run_mac_job = fake_mac_run  # type: ignore[method-assign]
+    await sched.tick_once()
+    await asyncio.sleep(0.05)
+
+    assert "预约启动" in db.get_job(delayed.id).block_reason
+    assert db.get_job(delayed.id).status == "queued"
+    assert ready.id in claimed_ids
+
+
+def test_schedule_plan_atomic_guards_and_hook(tmp_path: Path) -> None:
+    marker = tmp_path / "hook_called.json"
+    db = ClusterDB(tmp_path)
+    gpu_job = db.create_job(SubmitJobRequest(title="gpu-locked", command="echo gpu", target="5080", job_type="gpu", vram_gb=8))
+    cpu_job = db.create_job(
+        SubmitJobRequest(
+            title="cpu-move",
+            command="echo cpu",
+            target="5080",
+            job_type="cpu",
+            vram_gb=0,
+            migratable=True,
+            on_reschedule_cmd=f"printf '%s' \"$CLUSTER_HUB_EVENT_JSON\" > {marker}",
+        )
+    )
+
+    app = create_app(db=db, api_token="secret-plan-token-1234567890", config=_sample_config())
+    client = TestClient(app, client=("127.0.0.1", 55555))
+
+    # Reject migrating non-migratable GPU job to Mac
+    r_bad = client.post(
+        "/api/schedule/plan",
+        json={"items": [{"job_id": gpu_job.id, "target_assigned": "mac"}]},
+    )
+    assert r_bad.status_code == 400
+
+    # Commit valid drag-and-drop move + duration adjustment + delay
+    nb = time.time() + 1800
+    r_ok = client.post(
+        "/api/schedule/plan",
+        json={
+            "source": "gantt",
+            "items": [
+                {
+                    "job_id": cpu_job.id,
+                    "target_assigned": "mac",
+                    "not_before": nb,
+                    "estimated_duration_sec": 900,
+                }
+            ],
+        },
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["ok"] is True
+    assert body["revision"] == 1
+    assert len(body["events"]) == 1
+    updated_cpu = db.get_job(cpu_job.id)
+    assert updated_cpu.target_assigned == "mac"
+    assert updated_cpu.estimated_duration_sec == 900
+    assert updated_cpu.not_before is not None
+
+    # Verify L2 hook command actually ran with env JSON
+    for _ in range(30):
+        if marker.exists():
+            break
+        time.sleep(0.05)
+    assert marker.exists()
+    ev_data = json.loads(marker.read_text(encoding="utf-8"))
+    assert ev_data["job_id"] == cpu_job.id
+    assert ev_data["revision"] == 1
+
+    # Verify running job rejects cross-node migration but allows duration update
+    db.try_claim_job(gpu_job.id, "5080")
+    r_run_bad = client.post(
+        "/api/schedule/plan",
+        json={"items": [{"job_id": gpu_job.id, "target_assigned": "mac"}]},
+    )
+    assert r_run_bad.status_code == 400
+    r_run_ok = client.post(
+        "/api/schedule/plan",
+        json={"items": [{"job_id": gpu_job.id, "estimated_duration_sec": 2400}]},
+    )
+    assert r_run_ok.status_code == 200
+    assert db.get_job(gpu_job.id).estimated_duration_sec == 2400
+
+
+@pytest.mark.asyncio
+async def test_shared_gpu_lock_cooperation(tmp_path: Path) -> None:
+    lock_file = tmp_path / "mock_gpu_test.lock"
+    fh = lock_file.open("w+", encoding="utf-8")
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fh.write(json.dumps({"pid": 12345, "task": "demo_gpu_task"}))
+    fh.flush()
+
+    holder = probe_flock_holder(lock_file)
+    assert holder is not None
+    assert holder["task"] == "demo_gpu_task"
+
+    db = ClusterDB(tmp_path)
+    job = db.create_job(SubmitJobRequest(title="gpu-wait", command="echo ok", target="5080", job_type="gpu", vram_gb=4))
+    with acquire_shared_gpu_lock(job, lock_file) as ok:
+        assert ok is False
+
+    tel = FakeTelemetry(
+        NodeSnapshot(id="5080", label="5080", role="compute", online=True, vram_total_mb=16303, vram_free_mb=15000),
+        NodeSnapshot(id="mac", label="mac", role="compute", online=True, mem_available_mb=8000),
+    )
+    tel.lock_holder = holder
+    sched = ClusterScheduler(db, tel)  # type: ignore[arg-type]
+    await sched.tick_once()
+    cur = db.get_job(job.id)
+    assert cur.status == "blocked_external"
+    assert "物理锁" in cur.block_reason
+
+    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    fh.close()
+    assert probe_flock_holder(lock_file) is None
+
+    with acquire_shared_gpu_lock(job, lock_file) as ok:
+        assert ok is True
+        held = probe_flock_holder(lock_file)
+        assert held is not None and held.get("source") == "cluster-hub"
+    assert probe_flock_holder(lock_file) is None
+
+
+@pytest.mark.asyncio
+async def test_external_vram_guard_and_recommendations(tmp_path: Path) -> None:
+    db = ClusterDB(tmp_path)
+    job = db.create_job(SubmitJobRequest(title="gpu-train", command="echo gpu-done", target="auto", job_type="gpu", vram_gb=6.0))
+    cpu_on_5080 = db.create_job(SubmitJobRequest(title="prep", command="echo prep", target="5080", job_type="cpu", vram_gb=0.0, migratable=True))
+
+    busy_5080 = NodeSnapshot(
+        id="5080", label="5080", role="compute", online=True,
+        vram_total_mb=16303, vram_used_mb=6200, vram_free_mb=10103, external_vram_mb=4800,
+        gpu_processes=[GpuProcess(pid=99999, name="python3", human_label="🎨 ComfyUI WebUI 出图服务", used_vram_mb=4800, managed=False)],
+    )
+    mac_idle = NodeSnapshot(id="mac", label="mac", role="compute", online=True, mem_available_mb=6000)
+
+    recs = compute_recommendations([busy_5080, mac_idle], [job, cpu_on_5080], mac_max_concurrency=2)
+    assert len(recs) == 1
+    assert recs[0].action == "reassign_mac"
+    assert cpu_on_5080.id in recs[0].job_ids
+
+    tel = FakeTelemetry(busy_5080, mac_idle)
+    sched = ClusterScheduler(db, tel)  # type: ignore[arg-type]
+    await sched.tick_once()
+    cur = db.get_job(job.id)
+    assert cur.status == "blocked_external"
+    assert "ComfyUI" in cur.block_reason
+
+
+def test_lan_auth_middleware_and_worker_whitelist(tmp_path: Path) -> None:
+    db = ClusterDB(tmp_path)
+    app = create_app(db=db, api_token="secret-test-token-1234567890", config=_sample_config())
+
+    lan_client = TestClient(app, client=("192.168.10.22", 55555))
+    assert lan_client.get("/api/state").status_code == 403
+
+    pub_client = TestClient(app, client=("8.8.8.8", 55555))
+    assert pub_client.get("/api/state", headers={"Authorization": "Bearer secret-test-token-1234567890"}).status_code == 403
+
+    r_ok = lan_client.get("/api/state", headers={"Authorization": "Bearer secret-test-token-1234567890"})
+    assert r_ok.status_code == 200
+    assert "external_activities" in r_ok.json()
+    assert "recommendations" in r_ok.json()
+    assert "schedule_events" in r_ok.json()
+    assert r_ok.json()["version"] == "0.4.0"
+
+    r_bad = lan_client.post(
+        "/api/workers/rustdesk.service/control",
+        headers={"Authorization": "Bearer secret-test-token-1234567890"},
+        json={"action": "pause"},
+    )
+    assert r_bad.status_code == 403
+
+    r_sub = lan_client.post(
+        "/api/jobs",
+        headers={"Authorization": "Bearer secret-test-token-1234567890"},
+        json={
+            "title": "Mac dispatched build",
+            "command": "echo hi",
+            "target": "5080",
+            "job_type": "build",
+            "vram_gb": 0,
+            "source_host": "mac",
+            "conversation_id": "conv-mac-001",
+            "session_title": "Demo 联调",
+        },
+    )
+    assert r_sub.status_code == 200
+    jid = r_sub.json()["job"]["id"]
+    assert r_sub.json()["job"]["direction"] == "Mac 会话 → 5080"
+
+    r_prom = lan_client.post(
+        f"/api/jobs/{jid}/action",
+        headers={"Authorization": "Bearer secret-test-token-1234567890"},
+        json={"action": "promote_top"},
+    )
+    assert r_prom.status_code == 200
+    assert r_prom.json()["job"]["tier"] == 0
+
+    r_reas = lan_client.post(
+        f"/api/jobs/{jid}/action",
+        headers={"Authorization": "Bearer secret-test-token-1234567890"},
+        json={"action": "reassign_mac"},
+    )
+    assert r_reas.status_code == 200
+    assert r_reas.json()["job"]["target_assigned"] == "mac"
+    assert r_reas.json()["job"]["direction"] == "Mac 会话 → Mac"
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_registers_v4_tools() -> None:
+    from cluster_hub.mcp_server import APP_URI, mcp
+
+    tools = await mcp.list_tools()
+    names = {t.name for t in tools}
+    for expected in (
+        "open_cluster_hub",
+        "cluster_status",
+        "cluster_submit_job",
+        "cluster_list_jobs",
+        "cluster_job_logs",
+        "cluster_cancel_job",
+        "cluster_apply_scenario",
+        "app_get_state",
+        "app_submit_job",
+        "app_control_job",
+        "app_batch_reassign",
+        "app_control_worker",
+        "app_get_logs",
+        "app_toggle_pause",
+        "app_refresh_nodes",
+        "app_apply_scenario",
+        "app_apply_schedule_plan",
+    ):
+        assert expected in names, f"missing MCP tool: {expected}"
+
+    resources = await mcp.list_resources()
+    assert any(str(r.uri) == APP_URI and r.mime_type == "text/html;profile=mcp-app" for r in resources)
+
+
+def test_scenario_presets_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess as sp
+
+    called_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        called_cmds.append(list(cmd))
+        return sp.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("cluster_hub.daemon.subprocess.run", fake_run)
+
+    db = ClusterDB(tmp_path)
+    paused_job = db.create_job(SubmitJobRequest(title="night-job", command="echo ok", job_type="cpu", vram_gb=0))
+    db.update_job(paused_job.id, status="paused", block_reason="manual")
+
+    app = create_app(db=db, api_token="secret-scenario-token-1234567890", config=_sample_config())
+    client = TestClient(app, client=("127.0.0.1", 55555))
+
+    r1 = client.post("/api/scenario", json={"scenario": "train_exclusive"})
+    assert r1.status_code == 200
+    assert db.get_settings()["active_scenario"] == "train_exclusive"
+    assert all("rustdesk" not in " ".join(c).lower() for c in called_cmds)
+    assert any("stop" in c and "cloud-a-worker.service" in c for c in called_cmds)
+    assert any("stop" in c and "cloud-b-worker.service" in c for c in called_cmds)
+
+    called_cmds.clear()
+    r2 = client.post("/api/scenario", json={"scenario": "service"})
+    assert r2.status_code == 200
+    assert db.get_settings()["active_scenario"] == "service"
+    assert any("start" in c and "cloud-a-worker.service" in c for c in called_cmds)
+
+    called_cmds.clear()
+    r3 = client.post("/api/scenario", json={"scenario": "night_drain"})
+    assert r3.status_code == 200
+    assert db.get_settings()["active_scenario"] == "night_drain"
+    assert db.get_job(paused_job.id).status == "queued"
+
+
+def test_progress_parser() -> None:
+    tqdm_log = "loading...\n 20%|██        | 10/50 [00:10<00:40]\r 60%|██████    | 30/50 [00:30<00:20, 1.0it/s]"
+    p1 = parse_progress_from_log(tqdm_log)
+    assert p1 is not None and p1.percent == 60.0 and p1.label == "30/50" and p1.eta == "00:20" and p1.remaining_sec == 20 and p1.source == "tqdm"
+
+    p2 = parse_progress_from_log("train log\nEpoch 12/50 loss=0.42", started_at=100.0, now=220.0)
+    assert p2 is not None and p2.percent == 24.0 and p2.label == "Epoch 12/50" and p2.eta == "6m20s" and p2.remaining_sec == 380 and p2.source == "epoch"
+
+    p3 = parse_progress_from_log("processing [405/416] images")
+    assert p3 is not None and p3.label == "Step 405/416" and p3.source == "step" and p3.percent > 97.0
+
+    # L-2 regression: pure percentage format now computes remaining_sec & ETA
+    p4 = parse_progress_from_log("overall progress: 50%", started_at=100.0, now=200.0)
+    assert p4 is not None and p4.percent == 50.0 and p4.source == "percent" and p4.remaining_sec == 100 and p4.eta == "1m40s"
+
+
+def test_primary_history_and_zombie_detection() -> None:
+    tc = TelemetryCollector(get_managed_pgids=lambda: {}, config=_sample_config())
+    snap = NodeSnapshot(
+        id="5080",
+        label="5080",
+        role="compute",
+        online=True,
+        vram_total_mb=16303,
+        vram_used_mb=14000,
+        gpu_util_percent=1.0,
+        external_vram_mb=13500,
+        gpu_processes=[
+            GpuProcess(pid=101, name="worker", used_vram_mb=13500, managed=False, human_label="🎬 Demo Inference")
+        ],
+    )
+    tc._record_primary_health(snap, now=1000.0)
+    assert len(snap.history) == 1
+    assert snap.zombie_warning == ""
+
+    tc._record_primary_health(snap, now=1100.0)
+    assert snap.zombie_warning == ""
+
+    tc._record_primary_health(snap, now=1185.0)
+    assert "疑似僵尸占卡" in snap.zombie_warning and "Demo Inference" in snap.zombie_warning
+
+    snap_active = snap.model_copy(deep=True)
+    snap_active.gpu_util_percent = 65.0
+    tc._record_primary_health(snap_active, now=1200.0)
+    assert snap_active.zombie_warning == ""
+    assert tc._zombie_since is None
+
+    mac_snap = NodeSnapshot(
+        id="mac", label="Mac", role="compute", online=True,
+        cpu_percent=37.5, mem_total_mb=16384, mem_used_mb=8192,
+    )
+    tc._record_node_history("mac", mac_snap, now=1200.0)
+    assert mac_snap.history[0].cpu_pct == 37.5 and mac_snap.history[0].mem_pct == 50.0
+
+
+def test_gpu_queue_guard_hook() -> None:
+    import importlib.util
+
+    hook_path = Path(__file__).resolve().parents[1] / "hooks" / "gpu_queue_guard.py"
+    spec = importlib.util.spec_from_file_location("gpu_queue_guard", hook_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod.evaluate_command("torchrun --nproc_per_node=1 train.py")["decision"] == "deny"
+    assert mod.evaluate_command("python3 train.py --epochs 10")["decision"] == "deny"
+    assert mod.evaluate_command("accelerate launch lora_finetune.py")["decision"] == "deny"
+    assert mod.evaluate_command("CLUSTER_HUB_BYPASS=1 python3 train.py --epochs 10")["decision"] == "allow"
+    assert mod.evaluate_command("nvidia-smi --query-gpu=name --format=csv")["decision"] == "allow"
+    assert mod.evaluate_command("pytest -v")["decision"] == "allow"
+    assert mod.evaluate_command("python3 -c 'print(123)'")["decision"] == "allow"
+
+
+def test_repo_desensitization_no_private_strings() -> None:
+    """Guardrail for open-source release: ensure zero private host/IP/user/business strings remain."""
+    import base64
+
+    repo = Path(__file__).resolve().parents[1]
+    encoded_banned = [
+        "MTkyLjE2OC4zLg==",
+        "MTAwLjEwMi4=",
+        "bWFjNC1qZWZm",
+        "SmVmZi01MDgw",
+        "SmVmZi1OQVM=",
+        "eWpmMjc=",
+        "VGVsYS1UcnlPbg==",
+        "c2hlbHRlci13b3JrZXI=",
+        "amlhbnpodS13b3JrZXI=",
+        "L2hvbWUvamVmZg==",
+    ]
+    banned = [base64.b64decode(x).decode("utf-8") for x in encoded_banned]
+    hits: list[str] = []
+    for sub in ("src", "ui/src", "hooks", "rules", "skills"):
+        base = repo / sub
+        if not base.exists():
+            continue
+        for f in base.rglob("*"):
+            if not f.is_file() or "__pycache__" in f.parts:
+                continue
+            txt = f.read_text(encoding="utf-8", errors="ignore")
+            for word in banned:
+                if word in txt:
+                    hits.append(f"{f.relative_to(repo)}: contains '{word}'")
+    for doc in ("README.md", "cluster.toml.example", "plugin.json", "pyproject.toml"):
+        p = repo / doc
+        if p.exists():
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            for word in banned:
+                if word in txt:
+                    hits.append(f"{doc}: contains '{word}'")
+    assert hits == [], "Private strings leaked:\n" + "\n".join(hits)
