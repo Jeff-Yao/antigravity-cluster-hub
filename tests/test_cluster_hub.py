@@ -478,7 +478,7 @@ def test_lan_auth_middleware_and_worker_whitelist(tmp_path: Path) -> None:
     assert "external_activities" in r_ok.json()
     assert "recommendations" in r_ok.json()
     assert "schedule_events" in r_ok.json()
-    assert r_ok.json()["version"] == "0.5.1"
+    assert r_ok.json()["version"] == "0.5.2"
     assert "scheduled_tasks" in r_ok.json()
     assert "scheduled_tasks" in r_ok.json()["summary"]
 
@@ -797,7 +797,7 @@ def test_api_state_includes_scheduled_tasks(tmp_path: Path) -> None:
     r = client.get("/api/state")
     assert r.status_code == 200
     body = r.json()
-    assert body["version"] == "0.5.1"
+    assert body["version"] == "0.5.2"
     assert body["summary"]["scheduled_tasks"] == 1
     assert body["scheduled_tasks"][0]["title"] == "demo-job"
     assert body["scheduled_tasks"][0]["source"] == "systemd_timer"
@@ -935,3 +935,47 @@ def test_parse_macos_disks() -> None:
     assert abs(disks[0].used_gb - (disks[0].total_gb - disks[0].free_gb)) <= 0.1
     assert disks[1].mount == "/Volumes/Macintosh HD" and disks[1].kind == "internal_ssd"
     assert disks[1].label == "Macintosh HD"
+
+
+def test_parse_nvidia_smi_pmon_and_active_gpu_activity() -> None:
+    from cluster_hub.config import ProcessLabelRule
+    from cluster_hub.telemetry import parse_nvidia_smi_pmon
+
+    pmon_out = "\n".join(
+        [
+            "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command",
+            "# Idx           #    C/G      %      %      %      %      %      %    name",
+            "    0       2389     C      -      -      -      -      -      -    python",
+            "    0     409598     C     98     20      -      -      -      -    infer",
+        ]
+    )
+    sm_map = parse_nvidia_smi_pmon(pmon_out)
+    assert sm_map == {2389: 0, 409598: 98}
+
+    cfg = _sample_config()
+    cfg.process_label_rules.append(
+        ProcessLabelRule(
+            keywords=["demo-infer"],
+            label="🎬 Demo Inference",
+            default_project="DemoInf",
+            exclude_from_activity=True,
+        )
+    )
+    tc = TelemetryCollector(get_managed_pgids=lambda: {}, config=cfg)
+    procs = [
+        GpuProcess(
+            pid=409598,
+            name="infer",
+            used_vram_mb=13500,
+            sm_util_percent=98,
+            managed=False,
+            human_label="🎬 Demo Inference",
+            project_name="DemoInf",
+        )
+    ]
+    acts, _holder = tc._collect_external_activities_sync(procs)
+    active_proc = [a for a in acts if a.id == "ext-proc-409598"]
+    assert len(active_proc) == 1
+    assert active_proc[0].status == "active"
+    assert active_proc[0].vram_mb == 13500
+    assert "SM 98%" in active_proc[0].detail

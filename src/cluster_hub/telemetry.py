@@ -121,6 +121,26 @@ def parse_nvidia_smi_gpu(stdout: str) -> dict[str, object]:
     }
 
 
+def parse_nvidia_smi_pmon(stdout: str) -> dict[int, int]:
+    """Parse `nvidia-smi pmon -c 1` output into {pid: sm_util_percent}."""
+    sm_map: dict[int, int] = {}
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        pid = _parse_int(parts[1])
+        if pid <= 0:
+            continue
+        sm_raw = parts[3].strip()
+        sm = 0 if sm_raw in ("-", "N/A") else _parse_int(sm_raw)
+        if pid not in sm_map or sm > sm_map[pid]:
+            sm_map[pid] = max(0, min(100, sm))
+    return sm_map
+
+
 def parse_nvidia_smi_apps(
     stdout: str,
     managed_pgids: dict[int, str],
@@ -643,6 +663,7 @@ class TelemetryCollector:
                 external_lock_holder = h
                 break
 
+        covered_pids: set[int] = set()
         for w in workers:
             active_svc = svc_state.get(w.service_name) == "active" if w.service_name else False
             holder = self._probe_worker_lock(w)
@@ -658,11 +679,19 @@ class TelemetryCollector:
                 ):
                     is_ext_locked = True
 
-            vram_mb = sum(
-                p.used_vram_mb
+            matched_procs = [
+                p
                 for p in gpu_procs
-                if any(k.lower() in p.human_label.lower() for k in w.match_keywords)
-            )
+                if not p.managed
+                and any(
+                    k.lower() in p.human_label.lower()
+                    or k.lower() in p.project_name.lower()
+                    or k.lower() in p.name.lower()
+                    for k in w.match_keywords
+                )
+            ]
+            vram_mb = sum(p.used_vram_mb for p in matched_procs)
+            max_sm = max((p.sm_util_percent or 0 for p in matched_procs), default=0)
             direction = w.direction or f"{self.config.host_label(w.source_host)} → {self.config.host_label(w.node_id)}"
 
             if w.is_comfyui and w.queue_url:
@@ -681,6 +710,8 @@ class TelemetryCollector:
                     else (w.idle_hint if active_svc else w.stopped_hint)
                 )
                 status = "active" if comfy_run else ("queued" if comfy_pend else ("idle" if active_svc else "stopped"))
+                if status in ("active", "queued"):
+                    covered_pids.update(p.pid for p in matched_procs)
                 activities.append(
                     ExternalActivity(
                         id=w.id,
@@ -702,11 +733,22 @@ class TelemetryCollector:
 
             if is_ext_locked and holder:
                 task_lbl = str(holder.get("task", ""))
-                detail = f"{w.active_hint}: {task_lbl}" if task_lbl else w.active_hint
+                sm_tail = f" · SM {max_sm}%" if max_sm > 0 else ""
+                detail = (f"{w.active_hint}: {task_lbl}" if task_lbl else w.active_hint) + sm_tail
                 status = "active"
+                covered_pids.update(p.pid for p in matched_procs)
+            elif max_sm >= 5:
+                detail = f"正在推理 · SM {max_sm}% · 显存 {vram_mb / 1024:.1f}GB"
+                status = "active"
+                covered_pids.update(p.pid for p in matched_procs)
             elif active_svc:
                 tail = _read_tail_lines(Path(w.log_path), 3) if w.log_path else ""
-                detail = tail.splitlines()[-1][:140] if tail else w.idle_hint
+                base_idle = tail.splitlines()[-1][:140] if tail else w.idle_hint
+                detail = (
+                    f"模型驻留显存 {vram_mb / 1024:.1f}GB · {base_idle}"
+                    if vram_mb >= 2048
+                    else base_idle
+                )
                 status = "idle"
             else:
                 detail = w.stopped_hint
@@ -733,14 +775,23 @@ class TelemetryCollector:
         local_id = self.config.local_node.id
         local_lbl = self.config.host_label(local_id)
         for p in gpu_procs:
-            if p.managed or p.used_vram_mb < 300:
+            if p.managed or p.pid in covered_pids:
                 continue
-            if any(k.lower() in p.human_label.lower() for k in excluded_kws if k):
+            sm_val = p.sm_util_percent or 0
+            is_busy_gpu = sm_val >= 5
+            if not is_busy_gpu and p.used_vram_mb < 300:
+                continue
+            if not is_busy_gpu and any(k.lower() in p.human_label.lower() for k in excluded_kws if k):
                 continue
             key = p.human_label or p.project_name or p.name
             if key in seen_proj:
                 continue
             seen_proj.add(key)
+            detail = (
+                f"PID {p.pid} · SM {sm_val}% · 显存 {p.used_vram_mb} MiB"
+                if is_busy_gpu
+                else f"PID {p.pid} · 占用显存 {p.used_vram_mb} MiB"
+            )
             activities.append(
                 ExternalActivity(
                     id=f"ext-proc-{p.pid}",
@@ -748,7 +799,7 @@ class TelemetryCollector:
                     source_host="5080" if local_id == "5080" else "5080",
                     direction=f"手动终端 → {local_lbl}",
                     human_title=p.human_label or f"外部进程 ({p.name})",
-                    detail=f"PID {p.pid} · 占用显存 {p.used_vram_mb} MiB",
+                    detail=detail,
                     node_id=local_id,
                     vram_mb=p.used_vram_mb,
                     status="active",
@@ -848,6 +899,12 @@ class TelemetryCollector:
         if rc_p == 0:
             managed_pgids = self._get_managed_pgids()
             procs, external_mb = parse_nvidia_smi_apps(out_p, managed_pgids, config=self.config)
+            rc_pm, out_pm, _ = _run_cmd_sync(["nvidia-smi", "pmon", "-c", "1"], timeout=2.0)
+            if rc_pm == 0 and out_pm.strip():
+                pmon_map = parse_nvidia_smi_pmon(out_pm)
+                for p in procs:
+                    if p.pid in pmon_map:
+                        p.sm_util_percent = pmon_map[p.pid]
             snap.gpu_processes = procs
             snap.external_vram_mb = external_mb
 

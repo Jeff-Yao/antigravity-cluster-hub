@@ -251,10 +251,12 @@ export function renderGanttHTML(opts: GanttOptions): string {
   if (activeExtOnPrimary.length > 0) {
     activeExtOnPrimary.forEach((a, idx) => {
       const vramTxt = a.vram_mb > 0 ? `${(a.vram_mb / 1024).toFixed(1)}G` : a.status === 'queued' ? '排队' : '活跃';
+      const smMatch = (a.detail || '').match(/SM\s*\d+%/i);
+      const smTxt = smMatch ? `${smMatch[0].replace(/\s+/g, ' ')} · ` : '';
       extGpuItems.push({
         id: a.id,
         title: `🔒 外部占卡 · ${a.human_title}`,
-        meta: `${vramTxt} · 只读`,
+        meta: `${smTxt}${vramTxt} · 只读`,
         tip: `外部占卡（只读）\n${a.human_title}\n${a.direction || ''}\n${a.detail || ''}${a.vram_mb > 0 ? `\n显存: ${a.vram_mb} MiB` : ''}`,
         startTs: nowTs,
         durSec: extSpanSec,
@@ -286,7 +288,7 @@ export function renderGanttHTML(opts: GanttOptions): string {
       (a, b) => (a.next_run_at ?? Number.MAX_SAFE_INTEGER) - (b.next_run_at ?? Number.MAX_SAFE_INTEGER),
     );
     const slotEndTs: number[] = [];
-    const minVisualGapSec = windowSec * 0.11;
+    const minVisualGapSec = windowSec * 0.16;
     for (const t of sortedSched) {
       if (t.next_run_at == null) continue;
       if (t.next_run_at < originTs) continue;
@@ -399,7 +401,7 @@ export function renderGanttHTML(opts: GanttOptions): string {
                             .map(({ task, startTs, durSec, slot }) => {
                               const left = pct(startTs);
                               const right = pct(startTs + durSec);
-                              const width = Math.max(4.5, Math.min(100 - left, right - left));
+                              const width = Math.max(14, Math.min(100 - left, right - left));
                               const slotTop = 8 + slot * 34;
                               const srcTag = task.source === 'systemd_timer' ? 'systemd' : 'cron';
                               const tip = `系统计划任务（只读）\n名称: ${task.title}\n来源: ${srcTag}\n下次触发: ${fmtHM(startTs)}\n详情: ${task.unit_or_command || task.schedule_expr || ''}`;
@@ -484,7 +486,7 @@ export function renderGanttHTML(opts: GanttOptions): string {
                           .map((ext) => {
                             const left = pct(ext.startTs);
                             const right = pct(ext.startTs + ext.durSec);
-                            const width = Math.max(8, Math.min(100 - left, right - left));
+                            const width = Math.max(18, Math.min(100 - left, right - left));
                             const slotTop = 8 + ext.slot * 34;
                             return `
                               <div class="gantt-bar external-occ readonly"

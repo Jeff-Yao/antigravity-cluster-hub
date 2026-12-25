@@ -789,6 +789,8 @@ details.cmd-fold summary { cursor: pointer; user-select: none; }
   pointer-events: none;
 }
 .gantt-bar-title {
+  flex: 1 1 auto;
+  min-width: 0;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -845,6 +847,8 @@ details.cmd-fold summary { cursor: pointer; user-select: none; }
   box-shadow: none;
 }
 .gantt-bar.external-occ {
+  min-width: 145px;
+  max-width: calc(100% - 4px);
   background-color: var(--warn-bg);
   background-image: repeating-linear-gradient(
     -45deg,
@@ -861,6 +865,8 @@ details.cmd-fold summary { cursor: pointer; user-select: none; }
   opacity: 0.9;
 }
 .gantt-bar.scheduled-task {
+  min-width: 120px;
+  max-width: calc(100% - 4px);
   background: var(--cyan-bg);
   border: 1px dashed var(--cyan-border);
   color: var(--cyan);

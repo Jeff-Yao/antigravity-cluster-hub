@@ -263,7 +263,7 @@ mcp = MCPServer(
     name="cluster-hub",
     title="Cluster Hub 集群算力与队列",
     instructions="监控多节点异构集群与外部 Worker，提供动态 ETA 预测、甘特图拖拽排期与跨 Session 队列调度。",
-    version="0.5.1",
+    version="0.5.2",
 )
 
 

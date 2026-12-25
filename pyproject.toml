@@ -1,6 +1,6 @@
 [project]
 name = "antigravity-cluster-hub"
-version = "0.5.1"
+version = "0.5.2"
 description = "Lightweight heterogeneous GPU/CPU cluster monitor and cross-session job queue scheduler with Antigravity MCP App UI"
 requires-python = ">=3.11"
 dependencies = [

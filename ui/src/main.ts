@@ -200,7 +200,7 @@ interface HubState {
   error?: string;
 }
 
-const UI_VERSION = '0.5.1';
+const UI_VERSION = '0.5.2';
 const root = document.getElementById('root')!;
 const app = new App({ name: 'Cluster Hub', version: UI_VERSION }, {});
 

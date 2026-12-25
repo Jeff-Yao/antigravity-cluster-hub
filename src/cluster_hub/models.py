@@ -214,6 +214,7 @@ class GpuProcess(BaseModel):
     name: str
     cmdline: str = ""
     used_vram_mb: int = 0
+    sm_util_percent: int | None = None
     managed: bool = False
     job_id: str | None = None
     human_label: str = ""
