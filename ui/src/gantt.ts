@@ -55,9 +55,39 @@ export interface GanttPlanItem {
   tier?: number;
 }
 
+export interface GanttExternalActivity {
+  id: string;
+  human_title: string;
+  detail?: string;
+  node_id: string;
+  vram_mb: number;
+  status: 'active' | 'idle' | 'queued' | 'stopped';
+  direction?: string;
+  queue_running?: number;
+  queue_pending?: number;
+}
+
+export interface GanttScheduledTask {
+  id: string;
+  source: 'systemd_timer' | 'crontab';
+  node_id: string;
+  title: string;
+  schedule_expr?: string;
+  next_run_at?: number | null;
+  last_run_at?: number | null;
+  estimated_duration_sec?: number;
+  unit_or_command?: string;
+  active?: boolean;
+}
+
 export interface GanttOptions {
   nodes: GanttNode[];
   jobs: GanttJob[];
+  externalActivities?: GanttExternalActivity[];
+  scheduledTasks?: GanttScheduledTask[];
+  primaryExternalVramMb?: number;
+  vramGuardThresholdMb?: number;
+  showScheduled?: boolean;
   windowHours: number;
   nowTs: number;
   canUndo: boolean;
@@ -69,7 +99,7 @@ export interface GanttOptions {
 interface LaneDef {
   key: string;
   nodeId: string;
-  kind: 'gpu' | 'cpu' | 'secondary';
+  kind: 'gpu' | 'cpu' | 'secondary' | 'schedule';
   title: string;
   sub: string;
   paused: boolean;
@@ -157,8 +187,24 @@ function laneKeyForJob(job: GanttJob, lanes: LaneDef[]): string {
 }
 
 export function renderGanttHTML(opts: GanttOptions): string {
-  const { nodes, jobs, windowHours, nowTs, canUndo, canSendMessage, lastSummary, esc } = opts;
+  const {
+    nodes,
+    jobs,
+    externalActivities = [],
+    scheduledTasks = [],
+    primaryExternalVramMb = 0,
+    vramGuardThresholdMb = 2500,
+    showScheduled = true,
+    windowHours,
+    nowTs,
+    canUndo,
+    canSendMessage,
+    lastSummary,
+    esc,
+  } = opts;
   const lanes = buildLanes(nodes);
+  const primaryLane = lanes.find((l) => l.kind === 'gpu');
+  const primaryId = primaryLane?.nodeId || '5080';
   const activeJobs = jobs.filter((j) => ['running', 'queued', 'blocked_external'].includes(j.status));
 
   const windowSec = Math.max(3600, windowHours * 3600);
@@ -184,15 +230,110 @@ export function renderGanttHTML(opts: GanttOptions): string {
     grouped.set(lk, arr);
   }
 
+  // External GPU occupation bars projected onto the primary GPU swimlane (read-only)
+  const extGpuItems: Array<{
+    id: string;
+    title: string;
+    meta: string;
+    tip: string;
+    startTs: number;
+    durSec: number;
+    slot: number;
+  }> = [];
+  const activeExtOnPrimary = externalActivities.filter(
+    (a) => a.node_id === primaryId && (a.status === 'active' || a.status === 'queued'),
+  );
+  const extSpanSec = Math.max(900, Math.round(windowSec * 0.14));
+  const managedGpuMaxSlot = (grouped.get(`${primaryId}:gpu`) || []).reduce(
+    (acc, j) => Math.max(acc, (j.slot_index ?? 0) + 1),
+    0,
+  );
+  if (activeExtOnPrimary.length > 0) {
+    activeExtOnPrimary.forEach((a, idx) => {
+      const vramTxt = a.vram_mb > 0 ? `${(a.vram_mb / 1024).toFixed(1)}G` : a.status === 'queued' ? '排队' : '活跃';
+      extGpuItems.push({
+        id: a.id,
+        title: `🔒 外部占卡 · ${a.human_title}`,
+        meta: `${vramTxt} · 只读`,
+        tip: `外部占卡（只读）\n${a.human_title}\n${a.direction || ''}\n${a.detail || ''}${a.vram_mb > 0 ? `\n显存: ${a.vram_mb} MiB` : ''}`,
+        startTs: nowTs,
+        durSec: extSpanSec,
+        slot: managedGpuMaxSlot + idx,
+      });
+    });
+  } else if (primaryExternalVramMb > vramGuardThresholdMb) {
+    extGpuItems.push({
+      id: 'ext-vram-synth',
+      title: `🔒 外部占卡 (${primaryExternalVramMb}MB)`,
+      meta: `超阈值 · 只读`,
+      tip: `外部进程占用显存 ${primaryExternalVramMb} MiB（超过保护阈值 ${vramGuardThresholdMb} MiB），只读参考`,
+      startTs: nowTs,
+      durSec: extSpanSec,
+      slot: managedGpuMaxSlot,
+    });
+  }
+
+  // Scheduled system tasks (systemd timers & crontab) in a dedicated read-only lane
+  const scheduledInWindow: Array<{
+    task: GanttScheduledTask;
+    startTs: number;
+    durSec: number;
+    slot: number;
+  }> = [];
+  const scheduledOutsideWindow: GanttScheduledTask[] = [];
+  if (scheduledTasks.length > 0) {
+    const sortedSched = [...scheduledTasks].sort(
+      (a, b) => (a.next_run_at ?? Number.MAX_SAFE_INTEGER) - (b.next_run_at ?? Number.MAX_SAFE_INTEGER),
+    );
+    const slotEndTs: number[] = [];
+    const minVisualGapSec = windowSec * 0.11;
+    for (const t of sortedSched) {
+      if (t.next_run_at == null) continue;
+      if (t.next_run_at < originTs) continue;
+      if (t.next_run_at > endTs) {
+        scheduledOutsideWindow.push(t);
+        continue;
+      }
+      const dur = Math.max(60, t.estimated_duration_sec ?? 180);
+      const effectiveEnd = t.next_run_at + Math.max(dur, minVisualGapSec);
+      let slot = slotEndTs.findIndex((se) => se <= t.next_run_at!);
+      if (slot === -1) {
+        slot = slotEndTs.length;
+        slotEndTs.push(effectiveEnd);
+      } else {
+        slotEndTs[slot] = effectiveEnd;
+      }
+      scheduledInWindow.push({ task: t, startTs: t.next_run_at, durSec: dur, slot });
+    }
+  }
+
+  const allLanes: LaneDef[] = showScheduled
+    ? [
+        ...lanes,
+        {
+          key: 'schedule:local',
+          nodeId: primaryId,
+          kind: 'schedule',
+          title: '计划任务',
+          sub: 'systemd / crontab · 只读',
+          paused: false,
+          offline: false,
+        },
+      ]
+    : lanes;
+
+  const schedBtnCount = scheduledTasks.filter((t) => t.next_run_at != null).length;
+
   return `
     <div class="gantt-wrap" data-origin="${originTs}" data-window="${windowSec}" data-now="${nowTs}">
       <div class="gantt-toolbar">
         <div class="gantt-legend">
           <span>拖动条体：<strong>调序 / 跨机改派 / 右拖预约延迟</strong></span>
           <span>拖右边缘：<strong>修正时长（自动级联 ETA）</strong></span>
-          <span class="pill">⚡实时进度 · 📈历史均值 · ✋手动 · ~估算</span>
+          <span class="pill">⚡实时进度 · 📈历史均值 · ✋手动 · ~估算 · 🔒外部占卡 · ⏰计划任务</span>
         </div>
         <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+          <button class="btn sm ${showScheduled ? 'primary' : ''}" data-action="gantt-toggle-scheduled">⏰ 计划任务 (${schedBtnCount})</button>
           <div class="tabs">
             ${[1, 3, 12, 24]
               .map(
@@ -226,12 +367,69 @@ export function renderGanttHTML(opts: GanttOptions): string {
           </div>
         </div>
 
-        ${lanes
+        ${allLanes
           .map((lane) => {
+            if (lane.kind === 'schedule') {
+              const maxSchedSlot = scheduledInWindow.reduce((acc, it) => Math.max(acc, it.slot), 0);
+              const rowHeight = Math.max(54, 46 + maxSchedSlot * 34);
+              const outsidePill =
+                scheduledOutsideWindow.length > 0
+                  ? `<button class="btn sm" style="margin-top:3px;width:fit-content" data-action="gantt-zoom" data-hours="24">窗口外 +${scheduledOutsideWindow.length} 项 → 24h</button>`
+                  : '';
+              return `
+                <div class="gantt-row gantt-schedule-lane" data-lane-key="${esc(lane.key)}" data-lane-kind="schedule">
+                  <div class="gantt-lane-label">
+                    <div class="lane-title">⏰ ${esc(lane.title)}</div>
+                    <div class="lane-sub">${esc(lane.sub)}</div>
+                    ${outsidePill}
+                  </div>
+                  <div class="gantt-track" style="height:${rowHeight}px">
+                    ${ticks
+                      .map((t) => `<div class="gantt-grid-line" style="left:${t.left.toFixed(2)}%"></div>`)
+                      .join('')}
+                    <div class="gantt-now-line" style="left:${nowLeft.toFixed(2)}%"></div>
+                    ${
+                      scheduledInWindow.length === 0
+                        ? `<div class="gantt-empty-lane">${
+                            scheduledOutsideWindow.length > 0
+                              ? `当前 ${windowHours}h 窗口内无触发，${scheduledOutsideWindow.length} 项在更晚时间触发（点击左侧切至 24h）`
+                              : '未检测到本机 systemd timer / crontab 计划任务'
+                          }</div>`
+                        : scheduledInWindow
+                            .map(({ task, startTs, durSec, slot }) => {
+                              const left = pct(startTs);
+                              const right = pct(startTs + durSec);
+                              const width = Math.max(4.5, Math.min(100 - left, right - left));
+                              const slotTop = 8 + slot * 34;
+                              const srcTag = task.source === 'systemd_timer' ? 'systemd' : 'cron';
+                              const tip = `系统计划任务（只读）\n名称: ${task.title}\n来源: ${srcTag}\n下次触发: ${fmtHM(startTs)}\n详情: ${task.unit_or_command || task.schedule_expr || ''}`;
+                              return `
+                                <div class="gantt-bar scheduled-task readonly"
+                                     data-readonly="1"
+                                     data-readonly-reason="系统计划任务为只读参考泳道（由 systemd / crontab 管理），不可直接拖拽"
+                                     style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;top:${slotTop}px"
+                                     title="${esc(tip)}">
+                                  <div class="gantt-bar-content">
+                                    <span class="gantt-bar-title">⏰ ${esc(task.title)}</span>
+                                    <span class="gantt-bar-meta">${fmtHM(startTs)} · ${srcTag}</span>
+                                  </div>
+                                </div>
+                              `;
+                            })
+                            .join('')
+                    }
+                  </div>
+                </div>
+              `;
+            }
+
             const laneJobs = (grouped.get(lane.key) || []).sort(
               (a, b) => (a.projected_start_at ?? a.created_at) - (b.projected_start_at ?? b.created_at),
             );
-            const rowHeight = Math.max(54, 46 + (Math.max(0, ...laneJobs.map((j) => j.slot_index ?? 0)) * 34));
+            const laneExtBars = lane.kind === 'gpu' ? extGpuItems : [];
+            const maxJobSlot = laneJobs.reduce((acc, j) => Math.max(acc, j.slot_index ?? 0), 0);
+            const maxExtSlot = laneExtBars.reduce((acc, e) => Math.max(acc, e.slot), 0);
+            const rowHeight = Math.max(54, 46 + Math.max(maxJobSlot, maxExtSlot) * 34);
             return `
               <div class="gantt-row gantt-drop-lane" data-lane-key="${esc(lane.key)}" data-node-id="${esc(lane.nodeId)}" data-lane-kind="${esc(lane.kind)}">
                 <div class="gantt-lane-label">
@@ -244,9 +442,9 @@ export function renderGanttHTML(opts: GanttOptions): string {
                     .join('')}
                   <div class="gantt-now-line" style="left:${nowLeft.toFixed(2)}%"></div>
                   ${
-                    laneJobs.length === 0
+                    laneJobs.length === 0 && laneExtBars.length === 0
                       ? `<div class="gantt-empty-lane">空闲 — 可拖入可迁移任务</div>`
-                      : laneJobs
+                      : `${laneJobs
                           .map((j) => {
                             const sTs = j.projected_start_at ?? Math.max(nowTs, j.not_before ?? nowTs);
                             const durSec = Math.max(60, j.projected_duration_sec ?? j.estimated_duration_sec ?? 300);
@@ -282,7 +480,26 @@ export function renderGanttHTML(opts: GanttOptions): string {
                               </div>
                             `;
                           })
-                          .join('')
+                          .join('')}${laneExtBars
+                          .map((ext) => {
+                            const left = pct(ext.startTs);
+                            const right = pct(ext.startTs + ext.durSec);
+                            const width = Math.max(8, Math.min(100 - left, right - left));
+                            const slotTop = 8 + ext.slot * 34;
+                            return `
+                              <div class="gantt-bar external-occ readonly"
+                                   data-readonly="1"
+                                   data-readonly-reason="外部占卡服务为只读参考（非托管队列任务），不可直接拖拽"
+                                   style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;top:${slotTop}px"
+                                   title="${esc(ext.tip)}">
+                                <div class="gantt-bar-content">
+                                  <span class="gantt-bar-title">${esc(ext.title)}</span>
+                                  <span class="gantt-bar-meta">${esc(ext.meta)}</span>
+                                </div>
+                              </div>
+                            `;
+                          })
+                          .join('')}`
                   }
                 </div>
               </div>
@@ -291,9 +508,11 @@ export function renderGanttHTML(opts: GanttOptions): string {
           .join('')}
       </div>
       ${
-        activeJobs.length === 0
-          ? `<div class="empty" style="padding:14px">当前无运行或排队任务。派遣任务后将在此自动生成动态 ETA 时间线并支持拖拽优化。</div>`
-          : ''
+        activeJobs.length === 0 && extGpuItems.length === 0 && (!showScheduled || scheduledInWindow.length === 0)
+          ? `<div class="empty" style="padding:14px">当前窗口无运行、排队、外部占卡或计划任务。派遣任务后将在此自动生成动态 ETA 时间线并支持拖拽优化。</div>`
+          : activeJobs.length === 0
+            ? `<div class="empty" style="padding:10px 14px;font-size:11.5px">当前无托管排队任务（已展示外部占卡与系统计划任务只读参考）；提交排队任务后可在此拖拽调序与跨机改派。</div>`
+            : ''
       }
       <div class="gantt-drag-hint" id="gantt-drag-hint" style="display:none"></div>
     </div>
@@ -328,6 +547,12 @@ export function bindGanttInteractions(
   };
 
   wrap.querySelectorAll<HTMLElement>('.gantt-bar').forEach((bar) => {
+    if (bar.classList.contains('readonly') || bar.dataset.readonly === '1') {
+      bar.addEventListener('click', () => {
+        opts.onReject(bar.dataset.readonlyReason || '外部占卡/系统计划任务为只读参考泳道，不可直接拖拽');
+      });
+      return;
+    }
     bar.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0) return;
       const targetEl = ev.target as HTMLElement;

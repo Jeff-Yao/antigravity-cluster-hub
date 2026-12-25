@@ -478,7 +478,9 @@ def test_lan_auth_middleware_and_worker_whitelist(tmp_path: Path) -> None:
     assert "external_activities" in r_ok.json()
     assert "recommendations" in r_ok.json()
     assert "schedule_events" in r_ok.json()
-    assert r_ok.json()["version"] == "0.4.0"
+    assert r_ok.json()["version"] == "0.5.0"
+    assert "scheduled_tasks" in r_ok.json()
+    assert "scheduled_tasks" in r_ok.json()["summary"]
 
     r_bad = lan_client.post(
         "/api/workers/rustdesk.service/control",
@@ -547,6 +549,7 @@ async def test_mcp_server_registers_v4_tools() -> None:
         "app_refresh_nodes",
         "app_apply_scenario",
         "app_apply_schedule_plan",
+        "app_refresh",
     ):
         assert expected in names, f"missing MCP tool: {expected}"
 
@@ -703,3 +706,98 @@ def test_repo_desensitization_no_private_strings() -> None:
                 if word in txt:
                     hits.append(f"{doc}: contains '{word}'")
     assert hits == [], "Private strings leaked:\n" + "\n".join(hits)
+
+
+def test_parse_crontab_and_next_run() -> None:
+    from datetime import datetime
+    from cluster_hub.schedules import next_cron_run, parse_crontab
+
+    base = datetime(2026, 6, 15, 10, 15, 0).timestamp()  # Monday
+    nxt_6h = next_cron_run("23 */6 * * *", base)
+    assert nxt_6h is not None
+    dt_6h = datetime.fromtimestamp(nxt_6h)
+    assert (dt_6h.hour, dt_6h.minute) == (12, 23)
+
+    nxt_mon = next_cron_run("0 3 * * 1", base)
+    assert nxt_mon is not None
+    dt_mon = datetime.fromtimestamp(nxt_mon)
+    assert dt_mon.weekday() == 0 and (dt_mon.hour, dt_mon.minute) == (3, 0)
+    assert dt_mon.date() > datetime.fromtimestamp(base).date()
+
+    nxt_daily = next_cron_run("@daily", base)
+    assert nxt_daily is not None
+    dt_daily = datetime.fromtimestamp(nxt_daily)
+    assert (dt_daily.day, dt_daily.hour, dt_daily.minute) == (16, 0, 0)
+
+    sample = "\n".join(
+        [
+            "# comment line",
+            "PATH=/usr/bin:/bin",
+            "",
+            "23 */6 * * * /opt/demo/scripts/auto-update.sh >> /tmp/demo.log 2>&1",
+            "0 3 * * 1 /usr/bin/python3 /opt/demo/weekly_audit.py >> /tmp/audit.log 2>&1",
+            "@daily /opt/demo/backup_task.sh",
+        ]
+    )
+    tasks = parse_crontab(sample, node_id="node-a", now=base)
+    assert len(tasks) == 3
+    assert [t.title for t in tasks] == ["auto-update.sh", "weekly_audit.py", "backup_task.sh"]
+    assert all(t.source == "crontab" and t.node_id == "node-a" and t.next_run_at is not None for t in tasks)
+
+
+def test_parse_systemd_timers_json() -> None:
+    import json
+    from cluster_hub.schedules import parse_systemd_timers_json
+
+    raw = json.dumps(
+        [
+            {
+                "next": 1798165807454078,
+                "last": 1798165207434113,
+                "unit": "demo-sync.timer",
+                "activates": "demo-sync.service",
+            },
+            {
+                "next": None,
+                "last": 0,
+                "unit": "demo-disabled.timer",
+                "activates": "demo-disabled.service",
+            },
+        ]
+    )
+    tasks = parse_systemd_timers_json(raw, node_id="node-a")
+    assert len(tasks) == 2
+    assert tasks[0].title == "demo-sync"
+    assert tasks[0].source == "systemd_timer"
+    assert abs((tasks[0].next_run_at or 0) - 1798165807.454078) < 0.001
+    assert abs((tasks[0].last_run_at or 0) - 1798165207.434113) < 0.001
+    assert tasks[0].active is True
+    assert tasks[1].title == "demo-disabled"
+    assert tasks[1].next_run_at is None
+    assert tasks[1].active is False
+
+
+def test_api_state_includes_scheduled_tasks(tmp_path: Path) -> None:
+    from cluster_hub.models import ScheduledTask
+
+    db = ClusterDB(tmp_path)
+    app = create_app(db=db, api_token="secret-sched-token-1234567890", config=_sample_config())
+    app.state.telemetry._scheduled_tasks = [
+        ScheduledTask(
+            id="timer-5080-demo-job",
+            source="systemd_timer",
+            node_id="5080",
+            title="demo-job",
+            schedule_expr="demo-job.service",
+            next_run_at=1800000000.0,
+            unit_or_command="demo-job.timer",
+        )
+    ]
+    client = TestClient(app, client=("127.0.0.1", 55555))
+    r = client.get("/api/state")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["version"] == "0.5.0"
+    assert body["summary"]["scheduled_tasks"] == 1
+    assert body["scheduled_tasks"][0]["title"] == "demo-job"
+    assert body["scheduled_tasks"][0]["source"] == "systemd_timer"

@@ -827,3 +827,48 @@ details.cmd-fold summary { cursor: pointer; user-select: none; }
   color: var(--danger);
   border-color: var(--danger-border);
 }
+
+.version-banner {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid var(--warn-border);
+  border-radius: 9px;
+  padding: 7px 11px;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.gantt-bar.readonly {
+  cursor: default;
+}
+.gantt-bar.readonly:hover {
+  box-shadow: none;
+}
+.gantt-bar.external-occ {
+  background-color: var(--warn-bg);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 6px,
+    rgba(245, 158, 11, 0.14) 6px,
+    rgba(245, 158, 11, 0.14) 12px
+  );
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+.gantt-bar.external-occ .gantt-bar-meta {
+  color: var(--warn);
+  opacity: 0.9;
+}
+.gantt-bar.scheduled-task {
+  background: var(--cyan-bg);
+  border: 1px dashed var(--cyan-border);
+  color: var(--cyan);
+}
+.gantt-bar.scheduled-task .gantt-bar-meta {
+  color: var(--cyan);
+  opacity: 0.9;
+}
+.gantt-schedule-lane .gantt-lane-label {
+  background: var(--bg);
+}

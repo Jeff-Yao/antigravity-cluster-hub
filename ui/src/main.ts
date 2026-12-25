@@ -6,6 +6,7 @@ import {
 import {
   bindGanttInteractions,
   GanttPlanItem,
+  GanttScheduledTask,
   renderGanttHTML,
 } from './gantt';
 
@@ -168,6 +169,7 @@ interface HubState {
   nodes: NodeSnapshot[];
   jobs: JobRecord[];
   external_activities?: ExternalActivity[];
+  scheduled_tasks?: GanttScheduledTask[];
   recommendations?: ScheduleRecommendation[];
   sessions?: SessionSummary[];
   schedule_events?: ScheduleEvent[];
@@ -180,20 +182,25 @@ interface HubState {
     succeeded: number;
     failed: number;
     external_active?: number;
+    scheduled_tasks?: number;
   };
   initialFilter?: string;
   currentSourceHost?: string;
   error?: string;
 }
 
+const UI_VERSION = '0.5.0';
 const root = document.getElementById('root')!;
-const app = new App({ name: 'Cluster Hub', version: '0.4.0' }, {});
+const app = new App({ name: 'Cluster Hub', version: UI_VERSION }, {});
 
 let currentState: HubState | null = null;
 let filterStatus = 'all';
 let filterSessionKey = '';
 let viewMode: 'list' | 'sessions' | 'gantt' = 'gantt';
 let ganttWindowHours = 3;
+let showScheduledInGantt = true;
+let isManualRefreshing = false;
+let lastUpdatedTs = 0;
 let undoStack: GanttPlanItem[][] = [];
 let lastScheduleSummary = '';
 let showSubmitForm = false;
@@ -211,6 +218,12 @@ function fmtClock(ts?: number | null): string {
   if (!ts) return '';
   const d = new Date(ts * 1000);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function fmtClockSec(ts?: number | null): string {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
 function esc(str: unknown): string {
@@ -713,9 +726,16 @@ function renderJobCard(j: JobRecord): string {
 
 function renderJobsArea(jobs: JobRecord[]): string {
   if (viewMode === 'gantt') {
+    const primaryNode = (currentState?.nodes || []).find((n) => n.role === 'compute');
+    const extThreshold = Number(currentState?.settings?.vram_guard_threshold_mb ?? 2500);
     return renderGanttHTML({
       nodes: currentState?.nodes || [],
       jobs: currentState?.jobs || [],
+      externalActivities: currentState?.external_activities || [],
+      scheduledTasks: currentState?.scheduled_tasks || [],
+      primaryExternalVramMb: primaryNode?.external_vram_mb || 0,
+      vramGuardThresholdMb: extThreshold,
+      showScheduled: showScheduledInGantt,
       windowHours: ganttWindowHours,
       nowTs: currentState?.timestamp || Date.now() / 1000,
       canUndo: undoStack.length > 0,
@@ -815,29 +835,38 @@ function render() {
     ['done', '已结束'],
   ];
 
+  const versionMismatch = Boolean(currentState.version && currentState.version !== UI_VERSION);
+
   root.innerHTML = `
     <div class="app">
       <header class="header">
         <div class="brand">
           <span class="brand-mark">CH</span>
           <div>
-            <div class="brand-title">Cluster Hub 全景调度中枢 <span class="pill">v${esc(currentState.version || '0.4.0')} · ${esc(currentState.currentSourceHost || 'primary')}</span></div>
+            <div class="brand-title">Cluster Hub 全景调度中枢 <span class="pill">v${esc(currentState.version || UI_VERSION)} · ${esc(currentState.currentSourceHost || 'primary')}</span></div>
             <div class="summary-bar">
               <span class="pill info">运行 ${s.running}</span>
               ${s.blocked_external > 0 ? `<span class="pill warn">阻塞 ${s.blocked_external}</span>` : ''}
               <span class="pill">排队 ${s.queued}</span>
               ${s.external_active ? `<span class="pill warn">外部活跃 ${s.external_active}</span>` : ''}
+              ${s.scheduled_tasks ? `<span class="pill">计划任务 ${s.scheduled_tasks}</span>` : ''}
               <span class="pill ok">成功 ${s.succeeded}</span>
               ${s.failed > 0 ? `<span class="pill danger">失败 ${s.failed}</span>` : ''}
+              ${lastUpdatedTs ? `<span class="pill">更新于 ${fmtClockSec(lastUpdatedTs)}</span>` : ''}
             </div>
           </div>
         </div>
         <div class="header-actions">
-          <button class="btn sm" data-action="refresh">刷新</button>
+          <button class="btn sm" data-action="refresh" ${isManualRefreshing ? 'disabled' : ''}>${isManualRefreshing ? '刷新中...' : '刷新'}</button>
           <button class="btn sm primary" data-action="toggle-form">${showSubmitForm ? '收起表单' : '+ 派遣任务'}</button>
         </div>
       </header>
 
+      ${
+        versionMismatch
+          ? `<div class="version-banner">⚠️ 检测到界面版本 (v${UI_VERSION}) 与后台守护进程 (v${esc(currentState.version)}) 不一致，请在 Antigravity 中重载 Cluster Hub MCP 插件或重新打开侧边栏。</div>`
+          : ''
+      }
       ${renderScenarioBar()}
       ${renderRecommendations()}
 
@@ -880,6 +909,7 @@ async function fetchState() {
     const res = await app.callServerTool({ name: 'app_get_state', arguments: {} });
     if (res?.structuredContent) {
       currentState = res.structuredContent as unknown as HubState;
+      lastUpdatedTs = currentState.timestamp || Date.now() / 1000;
       render();
     }
     if (selectedLogJobId) {
@@ -974,9 +1004,24 @@ function bindEvents() {
     const act = el.dataset.action;
     el.onclick = async () => {
       if (act === 'refresh') {
-        await app.callServerTool({ name: 'app_refresh_nodes', arguments: {} }).catch(() => {});
-        await fetchState();
-        showToast('已触发全集群刷新');
+        if (isManualRefreshing) return;
+        isManualRefreshing = true;
+        render();
+        try {
+          const refRes = await app.callServerTool({ name: 'app_refresh', arguments: {} }).catch(() => null);
+          const sc = refRes?.structuredContent as HubState | undefined;
+          if (sc && Array.isArray(sc.nodes)) {
+            currentState = sc;
+            lastUpdatedTs = sc.timestamp || Date.now() / 1000;
+          } else {
+            await app.callServerTool({ name: 'app_refresh_nodes', arguments: {} }).catch(() => {});
+            await fetchState();
+          }
+          showToast('已刷新节点、队列与计划任务');
+        } finally {
+          isManualRefreshing = false;
+          render();
+        }
       } else if (act === 'toggle-form') {
         showSubmitForm = !showSubmitForm;
         render();
@@ -992,6 +1037,9 @@ function bindEvents() {
         render();
       } else if (act === 'gantt-zoom') {
         ganttWindowHours = Number(el.dataset.hours || 3);
+        render();
+      } else if (act === 'gantt-toggle-scheduled') {
+        showScheduledInGantt = !showScheduledInGantt;
         render();
       } else if (act === 'gantt-undo') {
         const prev = undoStack.pop();
@@ -1145,6 +1193,7 @@ function applyTheme(ctx: ReturnType<App['getHostContext']>) {
 app.ontoolresult = (result) => {
   if (result?.structuredContent) {
     currentState = result.structuredContent as unknown as HubState;
+    lastUpdatedTs = currentState.timestamp || Date.now() / 1000;
     if (currentState.initialFilter) {
       filterStatus = currentState.initialFilter;
     }

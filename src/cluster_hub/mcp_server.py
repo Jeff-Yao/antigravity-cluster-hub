@@ -228,6 +228,14 @@ def _format_status_summary(state: dict[str, Any]) -> str:
             lines.append(
                 f"  - `{j['id']}` [{j['status']}] P{j.get('tier', 2)} ({j.get('direction', '')}) [{src}] {j['title']}{eta_txt}{extra}"
             )
+    scheduled = state.get("scheduled_tasks") or []
+    upcoming = [t for t in scheduled if t.get("next_run_at")][:3]
+    if upcoming:
+        lines.append("\n### 近期系统计划任务 (systemd / crontab)")
+        for t in upcoming:
+            src_lbl = "systemd" if t.get("source") == "systemd_timer" else "cron"
+            lines.append(f"- `{_fmt_clock(t.get('next_run_at'))}` [{src_lbl}] {t.get('title', '')}")
+
     events = state.get("schedule_events") or []
     if events:
         lines.append("\n近期排期变更回执:")
@@ -248,7 +256,7 @@ mcp = MCPServer(
     name="cluster-hub",
     title="Cluster Hub 集群算力与队列",
     instructions="监控多节点异构集群与外部 Worker，提供动态 ETA 预测、甘特图拖拽排期与跨 Session 队列调度。",
-    version="0.4.0",
+    version="0.5.0",
 )
 
 
@@ -500,6 +508,15 @@ def app_toggle_pause(node_id: str, paused: bool) -> types.CallToolResult:
 def app_refresh_nodes() -> types.CallToolResult:
     res = _api_request("POST", "/api/refresh")
     return _tool_result("refreshed", res, is_error=not res.get("ok"))
+
+
+@mcp.tool(name="app_refresh", meta=APP_ONLY_META)
+def app_refresh() -> types.CallToolResult:
+    _api_request("POST", "/api/refresh")
+    state = _api_request("GET", "/api/state")
+    if isinstance(state, dict):
+        state["currentSourceHost"] = SOURCE_HOST
+    return _tool_result(json.dumps(state.get("summary", {})), state, is_error=state.get("ok") is False)
 
 
 @mcp.tool(name="app_apply_scenario", meta=APP_ONLY_META)

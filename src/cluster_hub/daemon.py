@@ -40,7 +40,7 @@ from cluster_hub.telemetry import TelemetryCollector
 
 DEFAULT_HOST = os.environ.get("CLUSTER_HUB_HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.environ.get("CLUSTER_HUB_PORT", "18790"))
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 
 
 def load_or_create_api_token(data_dir: Path | None = None) -> str:
@@ -305,6 +305,7 @@ def create_app(
                 and (j.target_assigned == n.id or (j.target_assigned is None and j.target_requested == n.id))
             )
         ext_acts = telemetry.get_external_activities()
+        scheduled_tasks = telemetry.get_scheduled_tasks()
         mac_conc = int(settings.get("mac_max_concurrency", "2") or 2)
         recs = compute_recommendations(nodes, jobs, mac_max_concurrency=mac_conc)
         sessions = aggregate_sessions(jobs)
@@ -326,6 +327,7 @@ def create_app(
             "nodes": [n.model_dump() for n in nodes],
             "jobs": [j.model_dump() for j in jobs],
             "external_activities": [a.model_dump() for a in ext_acts],
+            "scheduled_tasks": [t.model_dump() for t in scheduled_tasks],
             "recommendations": [r.model_dump() for r in recs],
             "sessions": [s.model_dump() for s in sessions],
             "schedule_events": [e.model_dump() for e in events],
@@ -339,6 +341,7 @@ def create_app(
                 "succeeded": sum(1 for j in jobs if j.status == "succeeded"),
                 "failed": sum(1 for j in jobs if j.status == "failed"),
                 "external_active": sum(1 for a in ext_acts if a.status in ("active", "queued")),
+                "scheduled_tasks": len(scheduled_tasks),
             },
         }
 

@@ -236,6 +236,19 @@ class ExternalActivity(BaseModel):
     queue_pending: int = 0
 
 
+class ScheduledTask(BaseModel):
+    id: str
+    source: Literal["systemd_timer", "crontab"]
+    node_id: str = "5080"
+    title: str
+    schedule_expr: str = ""
+    next_run_at: float | None = None
+    last_run_at: float | None = None
+    estimated_duration_sec: int = 180
+    unit_or_command: str = ""
+    active: bool = True
+
+
 class ScheduleRecommendation(BaseModel):
     id: str
     message: str

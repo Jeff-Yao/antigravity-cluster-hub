@@ -22,7 +22,14 @@ from cluster_hub.config import (
     RemoteNodeConfig,
     get_cluster_config,
 )
-from cluster_hub.models import ExternalActivity, GpuProcess, MetricPoint, NodeSnapshot
+from cluster_hub.models import (
+    ExternalActivity,
+    GpuProcess,
+    MetricPoint,
+    NodeSnapshot,
+    ScheduledTask,
+)
+from cluster_hub.schedules import collect_local_scheduled_tasks
 from cluster_hub.session_resolver import translate_gpu_process_label
 
 
@@ -393,6 +400,8 @@ class TelemetryCollector:
             self._snapshots[rn.id] = NodeSnapshot(id=rn.id, label=rn.label, role=rn.role)
 
         self._external_activities: list[ExternalActivity] = []
+        self._scheduled_tasks: list[ScheduledTask] = []
+        self._scheduled_updated_at: float = 0.0
         self._gpu_lock_holder: dict[str, object] | None = None
         self._histories: dict[str, collections.deque[MetricPoint]] = {
             nid: collections.deque(maxlen=100) for nid in self.config.all_node_ids()
@@ -424,10 +433,14 @@ class TelemetryCollector:
     def get_external_activities(self) -> list[ExternalActivity]:
         return [a.model_copy(deep=True) for a in self._external_activities]
 
+    def get_scheduled_tasks(self) -> list[ScheduledTask]:
+        return [t.model_copy(deep=True) for t in self._scheduled_tasks]
+
     def get_gpu_lock_holder(self) -> dict[str, object] | None:
         return dict(self._gpu_lock_holder) if self._gpu_lock_holder else None
 
     def trigger_refresh(self) -> None:
+        self._scheduled_updated_at = 0.0
         self._force_refresh.set()
 
     async def poll_local_once(self) -> NodeSnapshot:
@@ -670,6 +683,10 @@ class TelemetryCollector:
         self._gpu_lock_holder = lock_holder
         if lock_holder:
             snap.extra["gpu_lock_holder"] = lock_holder
+
+        if self._scheduled_updated_at == 0.0 or (now - self._scheduled_updated_at) >= 30.0:
+            self._scheduled_tasks = collect_local_scheduled_tasks(node_id=local_cfg.id, now=now)
+            self._scheduled_updated_at = now
 
         self._record_primary_health(snap, now)
         self._snapshots[local_cfg.id] = snap
@@ -953,6 +970,7 @@ class TelemetryCollector:
         while not self._stop_event.is_set():
             await self._force_refresh.wait()
             self._force_refresh.clear()
+            self._scheduled_updated_at = 0.0
             coros = [self.poll_local_once()] + [self.poll_remote_once(rn) for rn in self.config.remote_nodes]
             await asyncio.gather(*coros, return_exceptions=True)
 
