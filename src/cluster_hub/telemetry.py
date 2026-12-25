@@ -262,6 +262,56 @@ def parse_comfyui_queue(raw_json: str) -> tuple[int, int]:
         return 0, 0
 
 
+def parse_worker_queue_response(raw_json: str) -> tuple[int, int, str]:
+    """Parse queue/health JSON from ComfyUI, inference endpoints, or Studio APIs.
+
+    Returns (running, pending, active_title).
+    """
+    try:
+        data = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return 0, 0, ""
+    if not isinstance(data, dict):
+        return 0, 0, ""
+
+    # 1. ComfyUI /queue format
+    if isinstance(data.get("queue_running"), list) or isinstance(data.get("queue_pending"), list):
+        running = len(data.get("queue_running") or [])
+        pending = len(data.get("queue_pending") or [])
+        return running, pending, ""
+
+    # 2. Endpoint /health format (e.g. `tela serve`: jobs_in_progress / jobs_queued)
+    if "jobs_in_progress" in data or "jobs_queued" in data:
+        try:
+            running = max(0, int(data.get("jobs_in_progress") or 0))
+        except (ValueError, TypeError):
+            running = 0
+        try:
+            pending = max(0, int(data.get("jobs_queued") or 0))
+        except (ValueError, TypeError):
+            pending = 0
+        return running, pending, ""
+
+    # 3. Studio /api/queue format (`active`, `pending_count`, `system_busy`, `system_title`)
+    if "active" in data or "pending_count" in data or "system_busy" in data:
+        active = data.get("active")
+        running = 1 if (isinstance(active, dict) or bool(data.get("system_busy"))) else 0
+        raw_pending = data.get("pending_count")
+        if raw_pending is None:
+            raw_pending = len(data.get("pending") or []) if isinstance(data.get("pending"), list) else 0
+        try:
+            pending = max(0, int(raw_pending or 0))
+        except (ValueError, TypeError):
+            pending = 0
+        if isinstance(active, dict):
+            active_title = str(active.get("title") or active.get("kind") or "")[:80]
+        else:
+            active_title = str(data.get("system_title") or "")[:80]
+        return running, pending, active_title
+
+    return 0, 0, ""
+
+
 def _read_tail_lines(path: Path, n: int = 5) -> str:
     if not path.exists():
         return ""
@@ -972,7 +1022,7 @@ class TelemetryCollector:
         return None
 
     def _collect_external_activities_sync(
-        self, gpu_procs: list[GpuProcess]
+        self, gpu_procs: list[GpuProcess], gpu_util: float | None = None
     ) -> tuple[list[ExternalActivity], dict[str, object] | None]:
         activities: list[ExternalActivity] = []
         now = time.time()
@@ -1079,7 +1129,41 @@ class TelemetryCollector:
                 )
                 continue
 
-            if is_ext_locked and holder:
+            q_urls = list(dict.fromkeys([u for u in ([w.queue_url] + list(w.queue_urls)) if u]))
+            q_run = 0
+            q_pend = 0
+            q_title = ""
+            if q_urls:
+                try:
+                    with httpx.Client(timeout=0.8, trust_env=False) as client:
+                        for q_url in q_urls:
+                            try:
+                                r = client.get(q_url)
+                            except httpx.HTTPError:
+                                continue
+                            if r.status_code == 200:
+                                r_run, r_pend, r_title = parse_worker_queue_response(r.text)
+                                q_run += r_run
+                                q_pend += r_pend
+                                if not q_title and r_title:
+                                    q_title = r_title
+                except httpx.HTTPError:
+                    pass
+
+            if q_run > 0:
+                detail = (
+                    f"运行 {q_run}"
+                    + (f" · 排队 {q_pend}" if q_pend else "")
+                    + (f" · {q_title}" if q_title else "")
+                    + (f" · 显存 {vram_mb / 1024:.1f}GB" if vram_mb >= 1024 else "")
+                )
+                status = "active"
+                covered_pids.update(p.pid for p in matched_procs)
+            elif q_pend > 0:
+                detail = f"排队 {q_pend}" + (f" · 显存 {vram_mb / 1024:.1f}GB" if vram_mb >= 1024 else "")
+                status = "queued"
+                covered_pids.update(p.pid for p in matched_procs)
+            elif is_ext_locked and holder:
                 task_lbl = str(holder.get("task", ""))
                 sm_tail = f" · SM {max_sm}%" if max_sm > 0 else ""
                 detail = (f"{w.active_hint}: {task_lbl}" if task_lbl else w.active_hint) + sm_tail
@@ -1087,6 +1171,10 @@ class TelemetryCollector:
                 covered_pids.update(p.pid for p in matched_procs)
             elif max_sm >= 5:
                 detail = f"正在推理 · SM {max_sm}% · 显存 {vram_mb / 1024:.1f}GB"
+                status = "active"
+                covered_pids.update(p.pid for p in matched_procs)
+            elif vram_mb >= 2048 and (gpu_util or 0.0) >= 10.0:
+                detail = f"正在推理 · GPU {int(round(gpu_util or 0))}% · 显存 {vram_mb / 1024:.1f}GB"
                 status = "active"
                 covered_pids.update(p.pid for p in matched_procs)
             elif active_svc:
@@ -1115,6 +1203,9 @@ class TelemetryCollector:
                     status=status,
                     can_control=w.can_control,
                     service_name=w.service_name,
+                    queue_running=q_run,
+                    queue_pending=q_pend,
+                    active_task=q_title,
                     reserves_slot=w.reserves_slot,
                     source_origin="probe",
                     updated_at=now,
@@ -1262,7 +1353,9 @@ class TelemetryCollector:
             snap.gpu_processes = procs
             snap.external_vram_mb = external_mb
 
-        acts, lock_holder = self._collect_external_activities_sync(snap.gpu_processes)
+        acts, lock_holder = self._collect_external_activities_sync(
+            snap.gpu_processes, gpu_util=snap.gpu_util_percent
+        )
         with self._lock:
             self._activities_by_node[local_cfg.id] = acts
             self._gpu_lock_holder = lock_holder

@@ -74,6 +74,7 @@ class ExternalWorkerConfig(BaseModel):
     stopped_hint: str = "Stopped"
     active_hint: str = "Active"
     queue_url: str = ""
+    queue_urls: list[str] = Field(default_factory=list)
     is_comfyui: bool = False
     # v0.6.0 cross-node remote worker probe & control fields
     service_manager: Literal["systemd_user", "launchd", "docker", "process", "heartbeat"] = "systemd_user"

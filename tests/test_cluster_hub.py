@@ -1359,3 +1359,124 @@ def test_telemetry_bucketed_lock_no_lost_update() -> None:
     assert not errors
     ids = {a.id for a in tc.get_external_activities()}
     assert {f"{cfg.local_node.id}-act", "mac-worker-act", "hb-concurrent"}.issubset(ids)
+
+
+def test_parse_worker_queue_response_variants() -> None:
+    from cluster_hub.telemetry import parse_worker_queue_response
+
+    # ComfyUI /queue
+    assert parse_worker_queue_response('{"queue_running":[1,2],"queue_pending":[3]}') == (2, 1, "")
+    # Endpoint /health (`jobs_in_progress` / `jobs_queued`)
+    assert parse_worker_queue_response('{"ok":true,"jobs_in_progress":1,"jobs_queued":2}') == (1, 2, "")
+    # Studio /api/queue with active dict
+    assert parse_worker_queue_response(
+        '{"active":{"title":"Render Video Shot"},"pending_count":3,"system_busy":false}'
+    ) == (1, 3, "Render Video Shot")
+    # Studio /api/queue with system_busy fallback
+    assert parse_worker_queue_response(
+        '{"active":null,"pending":[{},{}],"system_busy":true,"system_title":"Loading Model"}'
+    ) == (1, 2, "Loading Model")
+    # Invalid / empty JSON / unrelated dict
+    assert parse_worker_queue_response("not-json") == (0, 0, "")
+    assert parse_worker_queue_response("[]") == (0, 0, "")
+    assert parse_worker_queue_response('{"ok":true}') == (0, 0, "")
+
+
+def test_local_worker_active_via_queue_urls_and_blackwell_gpu_util_fallback(monkeypatch) -> None:
+    from cluster_hub.config import ExternalWorkerConfig
+    from cluster_hub.telemetry import httpx
+
+    cfg = _sample_config()
+    cfg.external_workers.extend(
+        [
+            ExternalWorkerConfig(
+                id="ext-demo-studio",
+                service_name="demo-studio.service",
+                human_title="Demo Studio",
+                source_kind="local_webui",
+                source_host=cfg.local_node.id,
+                node_id=cfg.local_node.id,
+                match_keywords=["DemoStudio"],
+                queue_urls=[
+                    "http://127.0.0.1:19991/api/queue",
+                    "http://127.0.0.1:19992/health",
+                ],
+                idle_hint="Idle",
+                stopped_hint="Stopped",
+            ),
+            ExternalWorkerConfig(
+                id="ext-demo-blackwell",
+                service_name="demo-blackwell.service",
+                human_title="Demo Blackwell",
+                source_kind="local_webui",
+                source_host=cfg.local_node.id,
+                node_id=cfg.local_node.id,
+                match_keywords=["DemoBW"],
+                idle_hint="Idle",
+                stopped_hint="Stopped",
+            ),
+        ]
+    )
+
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str) -> None:
+            self.status_code = status_code
+            self.text = text
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def get(self, url: str) -> _FakeResp:
+            if url.endswith("/api/queue"):
+                return _FakeResp(200, '{"active":null,"pending_count":0,"system_busy":false}')
+            if url.endswith("/health"):
+                return _FakeResp(200, '{"ok":true,"jobs_in_progress":1,"jobs_queued":2}')
+            raise httpx.ConnectError("unexpected url")
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    tc = TelemetryCollector(get_managed_pgids=lambda: {}, config=cfg)
+    procs = [
+        GpuProcess(
+            pid=91001,
+            name="studio",
+            used_vram_mb=4096,
+            sm_util_percent=None,
+            managed=False,
+            human_label="DemoStudio",
+            project_name="DemoStudio",
+        ),
+        GpuProcess(
+            pid=91002,
+            name="bw-infer",
+            used_vram_mb=8192,
+            sm_util_percent=None,
+            managed=False,
+            human_label="DemoBW",
+            project_name="DemoBW",
+        ),
+    ]
+
+    # (a) queue_urls reports jobs_in_progress=1 even when gpu_util is 1%
+    acts_low, _ = tc._collect_external_activities_sync(procs, gpu_util=1.0)
+    by_id_low = {a.id: a for a in acts_low}
+    assert by_id_low["ext-demo-studio"].status == "active"
+    assert by_id_low["ext-demo-studio"].queue_running == 1
+    assert by_id_low["ext-demo-studio"].queue_pending == 2
+    assert "运行 1 · 排队 2" in by_id_low["ext-demo-studio"].detail
+    assert "ext-proc-91001" not in by_id_low
+    assert by_id_low["ext-demo-blackwell"].status == "stopped"
+
+    # (b) no queue_urls, high VRAM + gpu_util=85% triggers Blackwell fallback
+    acts_hi, _ = tc._collect_external_activities_sync(procs, gpu_util=85.0)
+    by_id_hi = {a.id: a for a in acts_hi}
+    assert by_id_hi["ext-demo-blackwell"].status == "active"
+    assert "GPU 85%" in by_id_hi["ext-demo-blackwell"].detail
+    assert "ext-proc-91002" not in by_id_hi

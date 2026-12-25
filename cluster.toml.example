@@ -96,6 +96,8 @@ idle_hint = "在线待命 (:8188)"
 stopped_hint = "服务未运行"
 queue_url = "http://127.0.0.1:8188/queue"
 is_comfyui = true
+# 也可为通用推理服务/多端点聚合配置 queue_urls（兼容 ComfyUI /queue、jobs_in_progress/jobs_queued /health 及 active/pending_count API）：
+# queue_urls = ["http://127.0.0.1:<studio-port>/api/queue", "http://127.0.0.1:<endpoint-port>/health"]
 
 # Mac 远端公有云 / 本地推理服务纳管示例（v0.6.0，支持 launchd / docker / process / heartbeat）
 # 注意：reserves_slot 默认为 false，避免常驻底座服务长期扣死 Mac 托管队列槽位。
