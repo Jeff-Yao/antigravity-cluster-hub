@@ -647,9 +647,14 @@ def create_app(
 
     @app.post("/api/nodes/{node_id}/pause")
     async def pause_node(node_id: str, req: PauseNodeRequest) -> dict[str, Any]:
-        if node_id not in ("5080", "mac"):
+        sec_node = cfg.secondary_compute_node()
+        if node_id in ("5080", cfg.local_node.id):
+            setting_key = "paused_5080"
+        elif node_id == "mac" or (sec_node and node_id == sec_node.id):
+            setting_key = "paused_mac"
+        else:
             raise HTTPException(status_code=400, detail=f"Node does not support queue pause: {node_id}")
-        store.set_setting(f"paused_{node_id}", "1" if req.paused else "0")
+        store.set_setting(setting_key, "1" if req.paused else "0")
         return {"ok": True, "node": node_id, "paused": req.paused}
 
     @app.post("/api/scenario")
