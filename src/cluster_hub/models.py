@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 TargetNode = Literal["auto", "5080", "mac"]
 AssignedNode = Literal["5080", "mac"]
@@ -99,6 +99,34 @@ class BatchReassignRequest(BaseModel):
 
 class WorkerControlRequest(BaseModel):
     action: Literal["pause", "resume"]
+
+
+class WorkerControlByIdRequest(BaseModel):
+    worker_id: str = Field(..., min_length=1, max_length=160)
+    action: Literal["pause", "resume"]
+
+
+class ExternalHeartbeatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_.:-]+$")
+    node_id: str = Field(default="mac", min_length=1, max_length=64)
+    human_title: str = Field(..., min_length=1, max_length=120)
+    source_kind: SourceKind = Field(default="cloud_web")
+    source_host: SourceHost = Field(default="public_cloud")
+    direction: str = Field(default="", max_length=80)
+    status: Literal["active", "queued", "idle", "stopped"] = Field(default="active")
+    detail: str = Field(default="", max_length=240)
+    active_task: str = Field(default="", max_length=120)
+    progress_percent: float | None = Field(default=None, ge=0.0, le=100.0)
+    eta_sec: int | None = Field(default=None, ge=0, le=86400)
+    cpu_percent: float = Field(default=0.0, ge=0.0, le=1600.0)
+    mem_mb: int = Field(default=0, ge=0, le=524288)
+    vram_mb: int = Field(default=0, ge=0, le=262144)
+    queue_running: int = Field(default=0, ge=0, le=10000)
+    queue_pending: int = Field(default=0, ge=0, le=10000)
+    ttl_sec: int = Field(default=90, ge=10, le=300)
+    reserves_slot: bool = Field(default=False)
 
 
 class PauseNodeRequest(BaseModel):
@@ -235,6 +263,14 @@ class ExternalActivity(BaseModel):
     service_name: str = ""
     queue_running: int = 0
     queue_pending: int = 0
+    cpu_percent: float = 0.0
+    mem_mb: int = 0
+    progress_percent: float | None = None
+    eta_sec: int | None = None
+    active_task: str = ""
+    reserves_slot: bool = False
+    source_origin: Literal["probe", "heartbeat"] = "probe"
+    updated_at: float = 0.0
 
 
 class ScheduledTask(BaseModel):

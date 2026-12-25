@@ -15,5 +15,6 @@ description: >-
 - `cluster_cancel_job(job_id)`: 安全取消排队中或运行中的任务进程组。
 - `cluster_apply_scenario(scenario)`: 一键切换工作场景（`train_exclusive` / `service` / `night_drain`）。
 
-## 配置文件
-本机节点与外部服务定义在 `~/.config/antigravity-cluster-hub/cluster.toml`（可参考仓库根部的 `cluster.toml.example`）。
+## 配置文件与外部心跳接入
+本机节点、Mac 远端 Worker（`launchd` / `docker` / `process`）与外部服务定义在 `~/.config/antigravity-cluster-hub/cluster.toml`（可参考仓库根部的 `cluster.toml.example`）。
+公有云或 Mac 脚本亦可通过 `POST /api/external/heartbeat`（带 `Authorization: Bearer <token>` 与 `ttl_sec`）实时上报进度与 ETA，并在甘特图 Mac 泳道只读投影。

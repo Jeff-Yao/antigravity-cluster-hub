@@ -889,3 +889,37 @@ details.cmd-fold summary { cursor: pointer; user-select: none; }
   margin-right: 4px;
   font-weight: 500;
 }
+
+.ext-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.ext-progress-row .bar {
+  flex: 1;
+}
+.gantt-bar-fill.ext-fill {
+  background: var(--warn);
+  opacity: 0.22;
+}
+.gantt-bar.external-sec {
+  background-color: var(--purple-bg);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 6px,
+    rgba(168, 85, 247, 0.14) 6px,
+    rgba(168, 85, 247, 0.14) 12px
+  );
+  border-color: var(--purple-border);
+  color: var(--purple);
+}
+.gantt-bar.external-sec .gantt-bar-meta {
+  color: var(--purple);
+  opacity: 0.9;
+}
+.gantt-bar.external-sec .gantt-bar-fill.ext-fill {
+  background: var(--purple);
+}

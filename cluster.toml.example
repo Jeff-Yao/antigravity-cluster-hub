@@ -97,6 +97,57 @@ stopped_hint = "服务未运行"
 queue_url = "http://127.0.0.1:8188/queue"
 is_comfyui = true
 
+# Mac 远端公有云 / 本地推理服务纳管示例（v0.6.0，支持 launchd / docker / process / heartbeat）
+# 注意：reserves_slot 默认为 false，避免常驻底座服务长期扣死 Mac 托管队列槽位。
+[[external_workers]]
+id = "ext-mac-cloud-worker"
+service_name = "com.example.mac-cloud-worker"
+service_manager = "launchd"
+launchd_plist = "~/Library/LaunchAgents/com.example.mac-cloud-worker.plist"
+human_title = "Example Mac Cloud Worker"
+source_kind = "cloud_web"
+source_host = "public_cloud"
+direction = "公有云 → Mac"
+node_id = "mac-worker"
+can_control = true
+reserves_slot = false
+process_pattern = "example-cloud-worker"
+cpu_active_threshold = 15.0
+idle_hint = "在线等待公有云任务"
+stopped_hint = "已暂停拉取"
+active_hint = "正在执行云端任务"
+
+[[external_workers]]
+id = "ext-mac-doc-container"
+service_name = "example-docreader"
+docker_container = "example-docreader"
+service_manager = "docker"
+human_title = "Example Mac Doc Engine"
+source_kind = "mac_service"
+source_host = "mac"
+direction = "Mac 服务 → Mac"
+node_id = "mac-worker"
+can_control = true
+reserves_slot = false
+idle_hint = "容器运行中"
+stopped_hint = "容器已停止"
+
+[[external_workers]]
+id = "ext-mac-ollama"
+service_name = "ollama"
+service_manager = "process"
+process_pattern = "ollama serve"
+match_keywords = ["ollama"]
+human_title = "Mac Ollama 本地推理"
+source_kind = "mac_service"
+source_host = "mac"
+direction = "Mac 服务 → Mac"
+node_id = "mac-worker"
+can_control = false
+reserves_slot = false
+idle_hint = "在线待命 (:11434)"
+stopped_hint = "服务未运行"
+
 # GPU 进程人性化标签规则（按顺序匹配）
 [[process_label_rules]]
 keywords = ["comfyui"]

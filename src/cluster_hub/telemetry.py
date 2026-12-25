@@ -7,9 +7,12 @@ import glob
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -25,6 +28,7 @@ from cluster_hub.config import (
 from cluster_hub.models import (
     DiskInfo,
     ExternalActivity,
+    ExternalHeartbeatRequest,
     GpuProcess,
     MetricPoint,
     NodeSnapshot,
@@ -549,6 +553,189 @@ def _run_cmd_sync(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
         return -1, "", str(exc)
 
 
+_MAX_HEARTBEATS = 64
+_VALID_SOURCE_HOSTS = frozenset({"5080", "mac", "laptop", "public_cloud"})
+_SAFE_CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]*$")
+
+
+def _normalize_source_host(raw: str, default: str = "5080") -> str:
+    if raw in _VALID_SOURCE_HOSTS:
+        return raw
+    return default if default in _VALID_SOURCE_HOSTS else "5080"
+
+
+def _parse_nonce_sections(out: str, nonce: str) -> dict[str, list[str]]:
+    prefix = f"__CH_{nonce}_"
+    sections: dict[str, list[str]] = {}
+    cur = ""
+    for ln in (out or "").splitlines():
+        if ln.startswith(prefix) and ln.endswith("__"):
+            cur = ln[len(prefix) : -2]
+            sections[cur] = []
+        elif cur:
+            sections[cur].append(ln)
+    return sections
+
+
+def _has_ollama_worker(workers: list[ExternalWorkerConfig]) -> bool:
+    for w in workers:
+        hay = " ".join([w.id, w.service_name, w.process_pattern, *w.match_keywords]).lower()
+        if "ollama" in hay:
+            return True
+    return False
+
+
+def parse_remote_macos_workers(
+    workers: list[ExternalWorkerConfig],
+    sections: dict[str, list[str]],
+    ollama_models: list[str] | None = None,
+    host_label_fn: Callable[[str], str] | None = None,
+    node_id: str = "mac",
+    now: float | None = None,
+) -> list[ExternalActivity]:
+    """Pure parser converting macOS remote probe sections into ExternalActivity entries."""
+    ts_now = time.time() if now is None else now
+    lbl_fn = host_label_fn or (lambda x: x)
+    models = list(ollama_models or [])
+
+    launchd_map: dict[str, str] = {}
+    for ln in sections.get("LAUNCHCTL", []):
+        parts = ln.strip().split("|")
+        if len(parts) >= 3 and parts[0] == "L":
+            launchd_map[parts[1].strip()] = parts[2].strip().lower()
+
+    docker_map: dict[str, str] = {}
+    for ln in sections.get("DOCKER", []):
+        parts = ln.strip().split("|")
+        if len(parts) >= 2:
+            cname = parts[0].strip().lstrip("/")
+            docker_map[cname] = parts[1].strip().lower()
+
+    http_map: dict[str, int] = {}
+    for ln in sections.get("HTTP", []):
+        parts = ln.strip().split("|", 1)
+        if len(parts) >= 2:
+            http_map[parts[0].strip()] = _parse_int(parts[1].strip(), 0)
+
+    log_map: dict[str, str] = {}
+    for ln in sections.get("LOGS", []):
+        parts = ln.strip().split("|", 1)
+        if len(parts) >= 2:
+            wid = parts[0].strip()
+            msg = parts[1].strip()
+            if msg:
+                log_map[wid] = msg[:160]
+
+    ps_rows: list[tuple[int, float, int, str]] = []
+    for ln in sections.get("PS", []):
+        parts = ln.strip().split(None, 3)
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
+        pid = _parse_int(parts[0])
+        cpu = _parse_float(parts[1])
+        rss_kb = _parse_int(parts[2])
+        cmd = parts[3]
+        low_cmd = cmd.lower()
+        # Exclude SSH probe shell, ps itself, and Cluster Hub managed remote jobs
+        if (
+            "cluster-hub-jobs/" in low_cmd
+            or "__ch_" in low_cmd
+            or "ps -axo pid,%cpu,rss,command" in low_cmd
+            or "launchctl print " in low_cmd
+        ):
+            continue
+        ps_rows.append((pid, cpu, rss_kb // 1024, cmd))
+
+    activities: list[ExternalActivity] = []
+    node_lbl = lbl_fn(node_id)
+    for w in workers:
+        if w.service_manager == "heartbeat":
+            continue
+        src_host = _normalize_source_host(w.source_host, default="mac")
+        direction = w.direction or f"{lbl_fn(src_host)} → {node_lbl}"
+        is_ollama = "ollama" in " ".join([w.id, w.service_name, w.process_pattern, *w.match_keywords]).lower()
+
+        svc_alive: bool | None = None
+        if w.service_manager == "launchd" and w.service_name:
+            st = launchd_map.get(w.service_name)
+            svc_alive = st == "active" if st is not None else False
+        elif w.service_manager == "docker" and w.docker_container:
+            cst = docker_map.get(w.docker_container.lstrip("/"))
+            svc_alive = cst in ("running", "restarting") if cst is not None else False
+
+        matched_cpu = 0.0
+        matched_mem_mb = 0
+        matched_count = 0
+        if w.process_pattern:
+            pat = w.process_pattern.lower()
+            for _pid, cpu, mem_mb, cmd in ps_rows:
+                if pat in cmd.lower():
+                    matched_cpu += cpu
+                    matched_mem_mb += mem_mb
+                    matched_count += 1
+            if svc_alive is None:
+                svc_alive = matched_count > 0
+
+        http_code = http_map.get(w.id)
+        http_ok = http_code is not None and 200 <= http_code < 400
+        if svc_alive is None and http_code is not None:
+            svc_alive = http_ok
+
+        cpu_val = round(matched_cpu, 1)
+        tail_msg = log_map.get(w.id, "")
+        active_task = ""
+        if is_ollama and models:
+            status = "active"
+            active_task = ", ".join(models[:3])
+            detail = f"已加载模型: {', '.join(models)}"
+        elif svc_alive is False:
+            status = "stopped"
+            detail = w.stopped_hint or "服务未运行"
+        elif cpu_val >= w.cpu_active_threshold:
+            status = "active"
+            detail = f"{w.active_hint} · CPU {cpu_val}%" + (f" · 内存 {matched_mem_mb}MB" if matched_mem_mb > 0 else "")
+        elif http_ok and w.health_url:
+            status = "idle"
+            detail = tail_msg or w.idle_hint or f"健康检查 OK (HTTP {http_code})"
+        elif svc_alive:
+            status = "idle"
+            detail = tail_msg or w.idle_hint or "在线待命"
+        else:
+            status = "stopped"
+            detail = w.stopped_hint or "服务未运行"
+
+        can_ctrl = (
+            w.can_control
+            and w.service_manager in ("launchd", "docker")
+            and not any(
+                tok in " ".join([w.id, w.service_name, w.docker_container, w.launchd_plist, w.process_pattern]).casefold()
+                for tok in ("rustdesk", "cluster-hub-daemon")
+            )
+        )
+        activities.append(
+            ExternalActivity(
+                id=w.id,
+                source_kind=w.source_kind,
+                source_host=src_host,  # type: ignore[arg-type]
+                direction=direction,
+                human_title=w.human_title,
+                detail=detail[:240],
+                node_id=node_id,
+                status=status,  # type: ignore[arg-type]
+                can_control=can_ctrl,
+                service_name=w.service_name or w.docker_container,
+                cpu_percent=cpu_val,
+                mem_mb=matched_mem_mb,
+                active_task=active_task,
+                reserves_slot=w.reserves_slot,
+                source_origin="probe",
+                updated_at=ts_now,
+            )
+        )
+    return activities
+
+
 class TelemetryCollector:
     def __init__(
         self,
@@ -558,6 +745,7 @@ class TelemetryCollector:
         self._get_managed_pgids = get_managed_pgids
         self.config = config or get_cluster_config()
         self._prev_cpu: tuple[int, int] | None = None
+        self._lock = threading.RLock()
 
         self._snapshots: dict[str, NodeSnapshot] = {
             self.config.local_node.id: NodeSnapshot(
@@ -569,7 +757,9 @@ class TelemetryCollector:
         for rn in self.config.remote_nodes:
             self._snapshots[rn.id] = NodeSnapshot(id=rn.id, label=rn.label, role=rn.role)
 
-        self._external_activities: list[ExternalActivity] = []
+        self._activities_by_node: dict[str, list[ExternalActivity]] = {}
+        self._heartbeats: dict[str, tuple[ExternalActivity, float]] = {}
+        self._node_poll_locks: dict[str, asyncio.Lock] = {}
         self._scheduled_tasks: list[ScheduledTask] = []
         self._scheduled_updated_at: float = 0.0
         self._gpu_lock_holder: dict[str, object] | None = None
@@ -581,47 +771,196 @@ class TelemetryCollector:
         self._stop_event = asyncio.Event()
         self._force_refresh = asyncio.Event()
 
+    def _get_node_lock(self, key: str) -> asyncio.Lock:
+        lock = self._node_poll_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._node_poll_locks[key] = lock
+        return lock
+
+    def _prune_heartbeats_locked(self, now_mono: float) -> None:
+        expired = [k for k, (_act, exp) in self._heartbeats.items() if exp <= now_mono]
+        for k in expired:
+            self._heartbeats.pop(k, None)
+
+    def upsert_heartbeat(self, req: ExternalHeartbeatRequest) -> ExternalActivity:
+        server_now = time.time()
+        expires_mono = time.monotonic() + float(req.ttl_sec)
+        canon_node = self.config.canonical_node_id(req.node_id)
+        node_lbl = self.config.host_label(canon_node)
+        src_host = _normalize_source_host(req.source_host, default="public_cloud")
+
+        with self._lock:
+            self._prune_heartbeats_locked(time.monotonic())
+            cfg_worker = next((w for w in self.config.external_workers if w.id == req.id), None)
+            if cfg_worker:
+                auth_node = self.config.canonical_node_id(cfg_worker.node_id)
+                auth_src = _normalize_source_host(cfg_worker.source_host, default=src_host)
+                auth_dir = cfg_worker.direction or f"{self.config.host_label(auth_src)} → {self.config.host_label(auth_node)}"
+                act = ExternalActivity(
+                    id=cfg_worker.id,
+                    source_kind=cfg_worker.source_kind,
+                    source_host=auth_src,  # type: ignore[arg-type]
+                    direction=auth_dir,
+                    human_title=req.human_title or cfg_worker.human_title,
+                    detail=req.detail or req.active_task or cfg_worker.active_hint,
+                    node_id=auth_node,
+                    vram_mb=req.vram_mb,
+                    status=req.status,
+                    can_control=bool(cfg_worker.can_control and cfg_worker.service_manager in ("systemd_user", "launchd", "docker")),
+                    service_name=cfg_worker.service_name or cfg_worker.docker_container,
+                    queue_running=req.queue_running,
+                    queue_pending=req.queue_pending,
+                    cpu_percent=req.cpu_percent,
+                    mem_mb=req.mem_mb,
+                    progress_percent=req.progress_percent,
+                    eta_sec=req.eta_sec,
+                    active_task=req.active_task,
+                    reserves_slot=cfg_worker.reserves_slot,
+                    source_origin="heartbeat",
+                    updated_at=server_now,
+                )
+            else:
+                if req.id not in self._heartbeats and len(self._heartbeats) >= _MAX_HEARTBEATS:
+                    oldest_key = min(self._heartbeats, key=lambda k: self._heartbeats[k][1])
+                    self._heartbeats.pop(oldest_key, None)
+                direction = req.direction or f"{self.config.host_label(src_host)} → {node_lbl}"
+                # Unknown dynamic IDs are strictly read-only and cannot reserve managed scheduler slots
+                act = ExternalActivity(
+                    id=req.id,
+                    source_kind=req.source_kind,
+                    source_host=src_host,  # type: ignore[arg-type]
+                    direction=direction,
+                    human_title=req.human_title,
+                    detail=req.detail or req.active_task or ("运行中" if req.status == "active" else req.status),
+                    node_id=canon_node,
+                    vram_mb=req.vram_mb,
+                    status=req.status,
+                    can_control=False,
+                    service_name="",
+                    queue_running=req.queue_running,
+                    queue_pending=req.queue_pending,
+                    cpu_percent=req.cpu_percent,
+                    mem_mb=req.mem_mb,
+                    progress_percent=req.progress_percent,
+                    eta_sec=req.eta_sec,
+                    active_task=req.active_task,
+                    reserves_slot=False,
+                    source_origin="heartbeat",
+                    updated_at=server_now,
+                )
+            self._heartbeats[act.id] = (act, expires_mono)
+            return act.model_copy(deep=True)
+
+    def remove_heartbeat(self, activity_id: str) -> bool:
+        with self._lock:
+            return self._heartbeats.pop(activity_id, None) is not None
+
     def get_snapshot(self, node_id: str) -> NodeSnapshot:
-        if node_id in self._snapshots:
-            return self._snapshots[node_id].model_copy(deep=True)
-        # Alias support for legacy callers using "5080" / "mac"
-        if node_id == "5080":
-            return self._snapshots[self.config.local_node.id].model_copy(deep=True)
-        if node_id == "mac":
-            sec = self.config.secondary_compute_node()
-            if sec and sec.id in self._snapshots:
-                return self._snapshots[sec.id].model_copy(deep=True)
+        with self._lock:
+            if node_id in self._snapshots:
+                return self._snapshots[node_id].model_copy(deep=True)
+            canon = self.config.canonical_node_id(node_id)
+            if canon in self._snapshots:
+                return self._snapshots[canon].model_copy(deep=True)
         return NodeSnapshot(id=node_id, label=node_id, role="monitor", online=False)
 
     def get_all_snapshots(self) -> list[NodeSnapshot]:
-        return [
-            self._snapshots[nid].model_copy(deep=True)
-            for nid in self.config.all_node_ids()
-            if nid in self._snapshots
-        ]
+        with self._lock:
+            return [
+                self._snapshots[nid].model_copy(deep=True)
+                for nid in self.config.all_node_ids()
+                if nid in self._snapshots
+            ]
 
     def get_external_activities(self) -> list[ExternalActivity]:
-        return [a.model_copy(deep=True) for a in self._external_activities]
+        now_mono = time.monotonic()
+        with self._lock:
+            self._prune_heartbeats_locked(now_mono)
+            merged_by_id: dict[str, ExternalActivity] = {}
+            ordered_ids: list[str] = []
+
+            for nid in self.config.all_node_ids():
+                for act in self._activities_by_node.get(nid, []):
+                    copy = act.model_copy(deep=True)
+                    merged_by_id[copy.id] = copy
+                    ordered_ids.append(copy.id)
+            for nid, acts in self._activities_by_node.items():
+                if nid in self.config.all_node_ids():
+                    continue
+                for act in acts:
+                    if act.id not in merged_by_id:
+                        merged_by_id[act.id] = act.model_copy(deep=True)
+                        ordered_ids.append(act.id)
+
+            for hb_id, (hb_act, _exp) in self._heartbeats.items():
+                if hb_id in merged_by_id:
+                    base = merged_by_id[hb_id]
+                    merged_by_id[hb_id] = base.model_copy(
+                        update={
+                            "status": hb_act.status,
+                            "detail": hb_act.detail or base.detail,
+                            "active_task": hb_act.active_task,
+                            "progress_percent": hb_act.progress_percent,
+                            "eta_sec": hb_act.eta_sec,
+                            "cpu_percent": hb_act.cpu_percent,
+                            "mem_mb": hb_act.mem_mb,
+                            "vram_mb": hb_act.vram_mb if hb_act.vram_mb > 0 else base.vram_mb,
+                            "queue_running": hb_act.queue_running,
+                            "queue_pending": hb_act.queue_pending,
+                            "source_origin": "heartbeat",
+                            "updated_at": hb_act.updated_at,
+                        }
+                    )
+                else:
+                    merged_by_id[hb_id] = hb_act.model_copy(deep=True)
+                    ordered_ids.append(hb_id)
+
+            return [merged_by_id[i] for i in ordered_ids]
+
+    def get_active_external_slots(self, node_id: str) -> tuple[int, list[str]]:
+        acts = self.get_external_activities()
+        seen: set[str] = set()
+        names: list[str] = []
+        for a in acts:
+            if a.id in seen:
+                continue
+            if not self.config.is_same_node(a.node_id, node_id):
+                continue
+            if a.reserves_slot and a.status in ("active", "queued"):
+                seen.add(a.id)
+                names.append(a.active_task or a.human_title)
+        return len(names), names
 
     def get_scheduled_tasks(self) -> list[ScheduledTask]:
-        return [t.model_copy(deep=True) for t in self._scheduled_tasks]
+        with self._lock:
+            return [t.model_copy(deep=True) for t in self._scheduled_tasks]
 
     def get_gpu_lock_holder(self) -> dict[str, object] | None:
-        return dict(self._gpu_lock_holder) if self._gpu_lock_holder else None
+        with self._lock:
+            return dict(self._gpu_lock_holder) if self._gpu_lock_holder else None
 
     def trigger_refresh(self) -> None:
         self._scheduled_updated_at = 0.0
         self._force_refresh.set()
 
     async def poll_local_once(self) -> NodeSnapshot:
-        return await asyncio.to_thread(self._collect_local_sync)
+        async with self._get_node_lock(f"node:{self.config.local_node.id}"):
+            return await asyncio.to_thread(self._collect_local_sync)
 
     async def poll_remote_once(self, rn: RemoteNodeConfig) -> NodeSnapshot:
-        if rn.platform == "macos":
-            return await asyncio.to_thread(self._collect_macos_sync, rn)
-        if rn.platform == "qnap":
-            return await asyncio.to_thread(self._collect_qnap_sync, rn)
-        return await asyncio.to_thread(self._collect_linux_remote_sync, rn)
+        async with self._get_node_lock(f"node:{rn.id}"):
+            if rn.platform == "macos":
+                return await asyncio.to_thread(self._collect_macos_sync, rn)
+            if rn.platform == "qnap":
+                return await asyncio.to_thread(self._collect_qnap_sync, rn)
+            return await asyncio.to_thread(self._collect_linux_remote_sync, rn)
+
+    async def poll_remote_workers_once(self, rn: RemoteNodeConfig) -> list[ExternalActivity]:
+        if rn.platform != "macos":
+            return []
+        async with self._get_node_lock(f"workers:{rn.id}"):
+            return await asyncio.to_thread(self._collect_macos_workers_sync, rn)
 
     def _probe_worker_lock(self, worker: ExternalWorkerConfig) -> dict[str, object] | None:
         if not worker.lock_glob:
@@ -636,7 +975,13 @@ class TelemetryCollector:
         self, gpu_procs: list[GpuProcess]
     ) -> tuple[list[ExternalActivity], dict[str, object] | None]:
         activities: list[ExternalActivity] = []
-        workers = self.config.external_workers
+        now = time.time()
+        local_id = self.config.local_node.id
+        workers = [
+            w
+            for w in self.config.external_workers
+            if self.config.is_same_node(w.node_id, local_id) and w.service_manager == "systemd_user"
+        ]
 
         unit_names = [w.service_name for w in workers if w.service_name]
         svc_state: dict[str, str] = {}
@@ -727,6 +1072,9 @@ class TelemetryCollector:
                         service_name=w.service_name,
                         queue_running=comfy_run,
                         queue_pending=comfy_pend,
+                        reserves_slot=w.reserves_slot,
+                        source_origin="probe",
+                        updated_at=now,
                     )
                 )
                 continue
@@ -767,6 +1115,9 @@ class TelemetryCollector:
                     status=status,
                     can_control=w.can_control,
                     service_name=w.service_name,
+                    reserves_slot=w.reserves_slot,
+                    source_origin="probe",
+                    updated_at=now,
                 )
             )
 
@@ -804,6 +1155,9 @@ class TelemetryCollector:
                     vram_mb=p.used_vram_mb,
                     status="active",
                     can_control=False,
+                    reserves_slot=False,
+                    source_origin="probe",
+                    updated_at=now,
                 )
             )
 
@@ -909,18 +1263,21 @@ class TelemetryCollector:
             snap.external_vram_mb = external_mb
 
         acts, lock_holder = self._collect_external_activities_sync(snap.gpu_processes)
-        remote_acts = [a for a in self._external_activities if a.node_id != local_cfg.id]
-        self._external_activities = acts + remote_acts
-        self._gpu_lock_holder = lock_holder
+        with self._lock:
+            self._activities_by_node[local_cfg.id] = acts
+            self._gpu_lock_holder = lock_holder
         if lock_holder:
             snap.extra["gpu_lock_holder"] = lock_holder
 
         if self._scheduled_updated_at == 0.0 or (now - self._scheduled_updated_at) >= 30.0:
-            self._scheduled_tasks = collect_local_scheduled_tasks(node_id=local_cfg.id, now=now)
-            self._scheduled_updated_at = now
+            sched = collect_local_scheduled_tasks(node_id=local_cfg.id, now=now)
+            with self._lock:
+                self._scheduled_tasks = sched
+                self._scheduled_updated_at = now
 
         self._record_primary_health(snap, now)
-        self._snapshots[local_cfg.id] = snap
+        with self._lock:
+            self._snapshots[local_cfg.id] = snap
         return snap
 
     def _record_node_history(self, node_id: str, snap: NodeSnapshot, now: float) -> MetricPoint:
@@ -1031,7 +1388,9 @@ class TelemetryCollector:
                 updated_at=now,
                 error=err.strip()[:120] or "SSH unreachable",
             )
-            self._snapshots[rn.id] = snap
+            with self._lock:
+                self._snapshots[rn.id] = snap
+                self._activities_by_node[rn.id] = []
             return snap
 
         sections = self._parse_sections(out)
@@ -1081,25 +1440,156 @@ class TelemetryCollector:
                 )
             ]
         self._record_node_history(rn.id, snap, now)
-        self._snapshots[rn.id] = snap
-
-        non_node_acts = [a for a in self._external_activities if a.node_id != rn.id]
-        if ollama_models:
-            non_node_acts.append(
-                ExternalActivity(
-                    id=f"ext-{rn.id}-ollama",
-                    source_kind="mac_service",
-                    source_host="mac",
-                    direction=f"{self.config.host_label(rn.id)} 服务 → {self.config.host_label(rn.id)}",
-                    human_title=f"{rn.label} Ollama 本地推理",
-                    detail=f"已加载模型: {', '.join(ollama_models)}",
-                    node_id=rn.id,
-                    status="active",
-                    can_control=False,
-                )
-            )
-        self._external_activities = non_node_acts
+        node_workers = [
+            w
+            for w in self.config.external_workers
+            if self.config.is_same_node(w.node_id, rn.id) and w.service_manager != "heartbeat"
+        ]
+        with self._lock:
+            self._snapshots[rn.id] = snap
+            if not _has_ollama_worker(node_workers):
+                existing = [
+                    a for a in self._activities_by_node.get(rn.id, []) if a.id != f"ext-{rn.id}-ollama"
+                ]
+                if ollama_models:
+                    existing.append(
+                        ExternalActivity(
+                            id=f"ext-{rn.id}-ollama",
+                            source_kind="mac_service",
+                            source_host="mac",
+                            direction=f"{self.config.host_label(rn.id)} 服务 → {self.config.host_label(rn.id)}",
+                            human_title=f"{rn.label} Ollama 本地推理",
+                            detail=f"已加载模型: {', '.join(ollama_models)}",
+                            node_id=rn.id,
+                            status="active",
+                            can_control=False,
+                            active_task=", ".join(ollama_models[:3]),
+                            reserves_slot=False,
+                            source_origin="probe",
+                            updated_at=now,
+                        )
+                    )
+                self._activities_by_node[rn.id] = existing
         return snap
+
+    def _collect_macos_workers_sync(self, rn: RemoteNodeConfig) -> list[ExternalActivity]:
+        now = time.time()
+        workers = [
+            w
+            for w in self.config.external_workers
+            if self.config.is_same_node(w.node_id, rn.id) and w.service_manager != "heartbeat"
+        ]
+        if not workers:
+            return []
+
+        with self._lock:
+            cur_snap = self._snapshots.get(rn.id)
+            if cur_snap and not cur_snap.online:
+                self._activities_by_node[rn.id] = []
+                return []
+            ollama_models = list(cur_snap.ollama_models) if cur_snap else []
+
+        nonce = secrets.token_hex(4)
+        parts_sh: list[str] = [
+            'export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH";'
+        ]
+
+        launchd_labels = [
+            w.service_name
+            for w in workers
+            if w.service_manager == "launchd" and w.service_name and _SAFE_LABEL_RE.fullmatch(w.service_name)
+        ]
+        if launchd_labels:
+            parts_sh.append(f'echo "__CH_{nonce}_LAUNCHCTL__"; UID_NUM=$(id -u);')
+            for lbl in launchd_labels:
+                parts_sh.append(
+                    f'/bin/launchctl print "gui/$UID_NUM/{lbl}" >/dev/null 2>&1 '
+                    f'&& echo "L|{lbl}|active" || echo "L|{lbl}|stopped";'
+                )
+
+        docker_names = [
+            w.docker_container.lstrip("/")
+            for w in workers
+            if w.service_manager == "docker"
+            and w.docker_container
+            and _SAFE_CONTAINER_RE.fullmatch(w.docker_container.lstrip("/"))
+        ]
+        if docker_names:
+            q_containers = " ".join(shlex.quote(c) for c in docker_names)
+            parts_sh.append(
+                f'echo "__CH_{nonce}_DOCKER__"; '
+                'DBIN=$(command -v docker || echo /usr/local/bin/docker); '
+                f'if [ -x "$DBIN" ]; then "$DBIN" inspect --format "{{{{.Name}}}}|{{{{.State.Status}}}}" {q_containers} 2>/dev/null || true; fi;'
+            )
+
+        if any(w.process_pattern for w in workers):
+            parts_sh.append(f'echo "__CH_{nonce}_PS__"; ps -axo pid,%cpu,rss,command 2>/dev/null || true;')
+
+        http_workers = [
+            w for w in workers if w.health_url and w.health_url.startswith(("http://127.0.0.1", "http://localhost"))
+        ]
+        if http_workers:
+            parts_sh.append(f'echo "__CH_{nonce}_HTTP__";')
+            for w in http_workers:
+                q_url = shlex.quote(w.health_url)
+                q_id = shlex.quote(w.id)
+                parts_sh.append(
+                    f'CODE=$(/usr/bin/curl -fsS -o /dev/null -w "%{{http_code}}" --connect-timeout 1 --max-time 2 --noproxy "*" {q_url} 2>/dev/null || echo 0); '
+                    f'echo {q_id}"|$CODE";'
+                )
+
+        log_workers = [w for w in workers if w.log_path and "\n" not in w.log_path and "\r" not in w.log_path]
+        if log_workers:
+            parts_sh.append(f'echo "__CH_{nonce}_LOGS__";')
+            for w in log_workers:
+                q_id = shlex.quote(w.id)
+                raw_lp = w.log_path
+                if raw_lp.startswith("~/"):
+                    lp_expr = '"$HOME"/' + shlex.quote(raw_lp[2:])
+                else:
+                    lp_expr = shlex.quote(raw_lp)
+                parts_sh.append(
+                    f'if [ -f {lp_expr} ]; then '
+                    f'LINE=$(tail -c 512 {lp_expr} 2>/dev/null | tr "\\r" "\\n" | sed "s/__CH_/__ch_/g" | tail -n 1); '
+                    f'echo {q_id}"|$LINE"; fi;'
+                )
+
+        parts_sh.append("exit 0")
+        script = " ".join(parts_sh)
+
+        rc, out, _err = _run_cmd_sync(
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=2",
+                "-o",
+                "ServerAliveInterval=2",
+                "-o",
+                "ServerAliveCountMax=1",
+                rn.ssh_host,
+                script,
+            ],
+            timeout=8.0,
+        )
+        if rc != 0:
+            with self._lock:
+                self._activities_by_node[rn.id] = []
+            return []
+
+        sections = _parse_nonce_sections(out, nonce)
+        parsed = parse_remote_macos_workers(
+            workers=workers,
+            sections=sections,
+            ollama_models=ollama_models,
+            host_label_fn=self.config.host_label,
+            node_id=rn.id,
+            now=now,
+        )
+        with self._lock:
+            self._activities_by_node[rn.id] = parsed
+        return [a.model_copy(deep=True) for a in parsed]
 
     def _collect_linux_remote_sync(self, rn: RemoteNodeConfig) -> NodeSnapshot:
         now = time.time()
@@ -1246,13 +1736,31 @@ class TelemetryCollector:
             snap = await self.poll_remote_once(rn)
             await self._sleep_or_refresh(rn.poll_interval_sec if snap.online else rn.offline_poll_interval_sec)
 
+    async def _loop_remote_workers(self, rn: RemoteNodeConfig) -> None:
+        while not self._stop_event.is_set():
+            await self.poll_remote_workers_once(rn)
+            await self._sleep_or_refresh(10.0)
+
     async def _refresh_watcher(self) -> None:
         while not self._stop_event.is_set():
             await self._force_refresh.wait()
             self._force_refresh.clear()
             self._scheduled_updated_at = 0.0
-            coros = [self.poll_local_once()] + [self.poll_remote_once(rn) for rn in self.config.remote_nodes]
+            coros: list[object] = [self.poll_local_once()] + [
+                self.poll_remote_once(rn) for rn in self.config.remote_nodes
+            ]
             await asyncio.gather(*coros, return_exceptions=True)
+            worker_coros = [
+                self.poll_remote_workers_once(rn)
+                for rn in self.config.remote_nodes
+                if rn.platform == "macos"
+                and any(
+                    self.config.is_same_node(w.node_id, rn.id) and w.service_manager != "heartbeat"
+                    for w in self.config.external_workers
+                )
+            ]
+            if worker_coros:
+                await asyncio.gather(*worker_coros, return_exceptions=True)
 
     def start(self) -> None:
         if self._tasks:
@@ -1263,6 +1771,15 @@ class TelemetryCollector:
             *[
                 asyncio.create_task(self._loop_remote(rn), name=f"telemetry-{rn.id}")
                 for rn in self.config.remote_nodes
+            ],
+            *[
+                asyncio.create_task(self._loop_remote_workers(rn), name=f"telemetry-workers-{rn.id}")
+                for rn in self.config.remote_nodes
+                if rn.platform == "macos"
+                and any(
+                    self.config.is_same_node(w.node_id, rn.id) and w.service_manager != "heartbeat"
+                    for w in self.config.external_workers
+                )
             ],
             asyncio.create_task(self._refresh_watcher(), name="telemetry-refresh"),
         ]

@@ -97,6 +97,14 @@ interface ExternalActivity {
   service_name: string;
   queue_running: number;
   queue_pending: number;
+  cpu_percent?: number;
+  mem_mb?: number;
+  progress_percent?: number | null;
+  eta_sec?: number | null;
+  active_task?: string;
+  reserves_slot?: boolean;
+  source_origin?: 'probe' | 'heartbeat';
+  updated_at?: number;
 }
 
 interface ScheduleRecommendation {
@@ -200,7 +208,7 @@ interface HubState {
   error?: string;
 }
 
-const UI_VERSION = '0.5.2';
+const UI_VERSION = '0.6.0';
 const root = document.getElementById('root')!;
 const app = new App({ name: 'Cluster Hub', version: UI_VERSION }, {});
 
@@ -364,7 +372,7 @@ function renderSparkline(n: NodeSnapshot): string {
   const cpuVals = points.map((pt) => pt.cpu_pct ?? 0);
   const avgCpu = Math.round(cpuVals.reduce((a, b) => a + b, 0) / cpuVals.length);
   const peakCpu = Math.round(Math.max(...cpuVals));
-  const hasGpu = n.id === '5080' && Boolean(n.vram_total_mb);
+  const hasGpu = Boolean(n.vram_total_mb && n.vram_total_mb > 0);
 
   const linesSvg = hasGpu
     ? `
@@ -413,8 +421,9 @@ function renderRecommendations(): string {
 }
 
 function renderNodeCard(n: NodeSnapshot): string {
+  const isGpuNode = Boolean(n.vram_total_mb && n.vram_total_mb > 0);
   const extThreshold = Number(currentState?.settings?.vram_guard_threshold_mb ?? 2500);
-  const hasExtAlert = n.id === '5080' && n.external_vram_mb > extThreshold;
+  const hasExtAlert = isGpuNode && n.external_vram_mb > extThreshold;
   const extProcs = (n.gpu_processes || []).filter((p) => !p.managed && p.used_vram_mb > 0);
   const cardCls = ['node-card', n.online ? '' : 'offline', hasExtAlert ? 'alert' : ''].filter(Boolean).join(' ');
 
@@ -488,7 +497,7 @@ function renderNodeCard(n: NodeSnapshot): string {
       : '';
 
   const gpuBlock =
-    n.id === '5080' && n.vram_total_mb
+    isGpuNode && n.vram_total_mb
       ? `
         <div class="metric-row">
           <div class="metric-label">
@@ -504,6 +513,30 @@ function renderNodeCard(n: NodeSnapshot): string {
         ${extSummaryBlock}
       `
       : '';
+
+  const nodeExtActive = !isGpuNode && n.role === 'compute'
+    ? (currentState?.external_activities || []).filter(
+        (a) => (a.node_id === n.id || a.node_id === 'mac') && (a.status === 'active' || a.status === 'queued'),
+      )
+    : [];
+  const secExtSummary = nodeExtActive.length > 0
+    ? `<div class="ext-box">
+        <div class="ext-box-head">
+          <span>☁️ 外部算力活跃</span>
+          <span class="ext-box-count">${nodeExtActive.length} 项</span>
+        </div>
+        <div class="chips">
+          ${nodeExtActive
+            .slice(0, 2)
+            .map((a) => {
+              const pTxt = a.progress_percent != null ? ` ${Math.round(Math.max(0, Math.min(100, a.progress_percent)))}%` : '';
+              const cTxt = a.cpu_percent && a.cpu_percent > 0 ? ` · CPU ${Math.round(a.cpu_percent)}%` : '';
+              return `<span class="pill warn">${esc(a.active_task || a.human_title)}${pTxt}${cTxt}</span>`;
+            })
+            .join('')}
+        </div>
+      </div>`
+    : '';
 
   const ollamaBlock =
     n.ollama_models && n.ollama_models.length > 0
@@ -531,11 +564,12 @@ function renderNodeCard(n: NodeSnapshot): string {
       ${
         n.mem_total_mb
           ? `<div class="metric-row">
-              <div class="metric-label"><span>${n.id === 'mac' ? '统一内存 (真实可用)' : '内存'}</span><strong>余 ${fmtGbFromMb(n.mem_available_mb)} / ${fmtGbFromMb(n.mem_total_mb)}</strong></div>
+              <div class="metric-label"><span>${!isGpuNode && n.role === 'compute' ? '统一内存 (真实可用)' : '内存'}</span><strong>余 ${fmtGbFromMb(n.mem_available_mb)} / ${fmtGbFromMb(n.mem_total_mb)}</strong></div>
               <div class="bar"><div class="bar-fill ${barColor(memPct)}" style="width:${memPct}%"></div></div>
             </div>`
           : ''
       }
+      ${secExtSummary}
       ${
         n.disks && n.disks.length > 0
           ? n.disks
@@ -585,8 +619,14 @@ function renderExternalActivities(): string {
           .map((a) => {
             const st = statusMap[a.status] || { label: a.status, cls: '' };
             const isStopped = a.status === 'stopped';
+            const pauseLbl = a.source_kind === 'cloud_web' ? '暂停拉取' : '停止服务';
+            const resumeLbl = a.source_kind === 'cloud_web' ? '恢复拉取' : '启动服务';
             const ctrlBtn = a.can_control
-              ? `<button class="btn sm ${isStopped ? 'ok' : 'warn'}" data-action="ctrl-worker" data-service="${esc(a.service_name)}" data-wact="${isStopped ? 'resume' : 'pause'}">${isStopped ? '恢复拉取' : '暂停拉取'}</button>`
+              ? `<button class="btn sm ${isStopped ? 'ok' : 'warn'}" data-action="ctrl-worker" data-worker-id="${esc(a.id)}" data-service="${esc(a.service_name)}" data-wact="${isStopped ? 'resume' : 'pause'}">${isStopped ? resumeLbl : pauseLbl}</button>`
+              : '';
+            const progVal = a.progress_percent != null ? Math.max(0, Math.min(100, Number(a.progress_percent))) : null;
+            const memTxt = a.mem_mb && a.mem_mb > 0
+              ? (a.mem_mb >= 1024 ? `${(a.mem_mb / 1024).toFixed(1)}G` : `${a.mem_mb}MB`)
               : '';
             return `
               <div class="ext-card ${esc(a.status)}">
@@ -596,9 +636,22 @@ function renderExternalActivities(): string {
                 </div>
                 <div class="chips">
                   <span class="pill cyan">${esc(a.direction)}</span>
-                  ${a.vram_mb > 0 ? `<span class="pill warn">显存 ${a.vram_mb}MB</span>` : ''}
+                  ${a.source_origin === 'heartbeat' ? `<span class="pill purple">📡 实时上报</span>` : ''}
+                  ${a.reserves_slot ? `<span class="pill warn">占槽</span>` : ''}
+                  ${a.vram_mb > 0 ? `<span class="pill warn">显存 ${esc(a.vram_mb)}MB</span>` : ''}
+                  ${a.cpu_percent && a.cpu_percent > 0 ? `<span class="pill info">CPU ${esc(a.cpu_percent)}%</span>` : ''}
+                  ${memTxt ? `<span class="pill">内存 ${esc(memTxt)}</span>` : ''}
                   ${a.queue_running + a.queue_pending > 0 ? `<span class="pill info">队列 ${a.queue_running}+${a.queue_pending}</span>` : ''}
                 </div>
+                ${a.active_task ? `<div class="ext-detail"><strong>当前任务：</strong>${esc(a.active_task)}</div>` : ''}
+                ${
+                  progVal != null
+                    ? `<div class="ext-progress-row">
+                        <div class="bar"><div class="bar-fill ${barColor(progVal)}" style="width:${progVal.toFixed(1)}%"></div></div>
+                        <span>${Math.round(progVal)}%</span>
+                      </div>`
+                    : ''
+                }
                 <div class="ext-detail">${esc(a.detail)}</div>
                 ${ctrlBtn ? `<div style="display:flex;justify-content:flex-end;margin-top:2px">${ctrlBtn}</div>` : ''}
               </div>
@@ -1109,12 +1162,23 @@ function bindEvents() {
         showToast(`已复制反查锚点: conversation://${cid.slice(0, 8)}…`);
       } else if (act === 'apply-scenario') {
         const scenario = el.dataset.scenario || 'service';
-        const res = await app.callServerTool({ name: 'app_apply_scenario', arguments: { scenario } });
-        const sc = (res?.structuredContent || {}) as { actions?: string[]; warnings?: string[] };
-        await fetchState();
-        const msg = (sc.actions || []).join(' · ') || `已切换至 ${scenario}`;
-        const warnTail = sc.warnings && sc.warnings.length ? `（提示: ${sc.warnings.length} 项警告）` : '';
-        showToast(`${msg}${warnTail}`);
+        el.setAttribute('disabled', 'true');
+        try {
+          const res = await app.callServerTool({ name: 'app_apply_scenario', arguments: { scenario } });
+          const sc = (res?.structuredContent || {}) as { ok?: boolean; error?: string; actions?: string[]; warnings?: string[] };
+          await fetchState();
+          if (res?.isError || sc.ok === false) {
+            showToast(`❌ 场景切换失败: ${sc.error || '请检查后端日志'}`);
+          } else {
+            const msg = (sc.actions || []).join(' · ') || `已切换至 ${scenario}`;
+            const warnTail = sc.warnings && sc.warnings.length ? `（提示: ${sc.warnings.length} 项警告）` : '';
+            showToast(`${msg}${warnTail}`);
+          }
+        } catch (err) {
+          showToast(`❌ 场景切换异常: ${String(err)}`);
+        } finally {
+          el.removeAttribute('disabled');
+        }
       } else if (act === 'apply-rec') {
         const target = el.dataset.target || 'mac';
         const ids = (el.dataset.ids || '').split(',').filter(Boolean);
@@ -1124,11 +1188,24 @@ function bindEvents() {
           showToast(`已改派 ${ids.length} 个任务到 ${target}`);
         }
       } else if (act === 'ctrl-worker') {
-        const service = el.dataset.service!;
-        const wact = el.dataset.wact!;
-        await app.callServerTool({ name: 'app_control_worker', arguments: { service_name: service, action: wact } });
-        await fetchState();
-        showToast(`${service} 已${wact === 'pause' ? '暂停拉取' : '恢复拉取'}`);
+        const workerId = el.dataset.workerId || el.dataset.service || '';
+        const wact = el.dataset.wact || 'pause';
+        el.setAttribute('disabled', 'true');
+        try {
+          const res = await app.callServerTool({ name: 'app_control_worker', arguments: { service_name: workerId, action: wact } });
+          const sc = (res?.structuredContent || {}) as { ok?: boolean; error?: string; service?: string };
+          await fetchState();
+          if (res?.isError || sc.ok === false) {
+            showToast(`❌ 操作失败: ${sc.error || '服务控制未生效'}`);
+          } else {
+            const label = sc.service || workerId;
+            showToast(`${label} 已${wact === 'pause' ? '暂停/停止' : '恢复/启动'}`);
+          }
+        } catch (err) {
+          showToast(`❌ 控制异常: ${String(err)}`);
+        } finally {
+          el.removeAttribute('disabled');
+        }
       } else if (act === 'toggle-pause') {
         const nodeId = el.dataset.node!;
         const paused = el.dataset.paused === '1';

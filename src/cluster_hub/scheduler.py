@@ -15,7 +15,7 @@ from typing import Iterator
 
 from cluster_hub.config import ClusterConfig, get_cluster_config
 from cluster_hub.db import ClusterDB
-from cluster_hub.models import JobRecord, NodeSnapshot, ScheduleRecommendation
+from cluster_hub.models import ExternalActivity, JobRecord, NodeSnapshot, ScheduleRecommendation
 from cluster_hub.telemetry import TelemetryCollector, format_lock_holder_label
 
 RSYNC_EXCLUDES = [
@@ -103,15 +103,30 @@ def compute_recommendations(
     nodes: list[NodeSnapshot],
     jobs: list[JobRecord],
     mac_max_concurrency: int = 2,
+    external_activities: list[ExternalActivity] | None = None,
 ) -> list[ScheduleRecommendation]:
-    """Identify dynamic load-balancing opportunities across 5080 and Mac."""
+    """Identify dynamic load-balancing opportunities across primary and secondary compute nodes."""
     recs: list[ScheduleRecommendation] = []
     by_id = {n.id: n for n in nodes}
     mac = by_id.get("mac")
+    if mac is None:
+        compute_nodes = [n for n in nodes if n.role == "compute"]
+        if len(compute_nodes) >= 2:
+            mac = compute_nodes[1]
     if mac and mac.online and not mac.paused:
-        mac_running = sum(1 for j in jobs if j.status == "running" and j.target_assigned == "mac")
+        mac_running = sum(1 for j in jobs if j.status == "running" and j.target_assigned in ("mac", mac.id))
+        ext_seen: set[str] = set()
+        for a in external_activities or []:
+            if (
+                a.reserves_slot
+                and a.status in ("active", "queued")
+                and a.node_id in (mac.id, "mac")
+            ):
+                ext_seen.add(a.id)
+        ext_slots = len(ext_seen)
+        free_slots = max(0, mac_max_concurrency - mac_running - ext_slots)
         mac_avail = mac.mem_available_mb or 0
-        if mac_running < mac_max_concurrency and mac_avail >= 2560:
+        if free_slots > 0 and mac_avail >= 2560:
             migratable_on_5080 = [
                 j
                 for j in jobs
@@ -120,13 +135,13 @@ def compute_recommendations(
                 and (j.target_assigned == "5080" or j.target_requested == "5080")
             ]
             if migratable_on_5080:
-                ids = [j.id for j in migratable_on_5080[: max(1, mac_max_concurrency - mac_running)]]
+                ids = [j.id for j in migratable_on_5080[:free_slots]]
                 recs.append(
                     ScheduleRecommendation(
                         id="rec-offload-mac",
                         message=(
                             f"5080 上有 {len(migratable_on_5080)} 个可迁移任务正在排队，"
-                            f"Mac 当前空闲（余 {mac_avail / 1024:.1f}G 内存）— 可一键改派 {len(ids)} 个到 Mac 加速执行。"
+                            f"Mac 当前空闲（余 {mac_avail / 1024:.1f}G 内存 · {free_slots} 空槽）— 可一键改派 {len(ids)} 个到 Mac 加速执行。"
                         ),
                         action="reassign_mac",
                         job_ids=ids,
@@ -149,6 +164,12 @@ class ClusterScheduler:
     def get_managed_pgids(self) -> dict[int, str]:
         return dict(self._managed_pgids)
 
+    def _get_active_external_slots(self, node_id: str) -> tuple[int, list[str]]:
+        fn = getattr(self.telemetry, "get_active_external_slots", None)
+        if callable(fn):
+            return fn(node_id)
+        return 0, []
+
     def _choose_target(self, job: JobRecord, mac_snap: NodeSnapshot) -> str:
         if job.target_requested in ("5080", "mac"):
             return job.target_requested
@@ -158,10 +179,11 @@ class ClusterScheduler:
             running_mac = sum(
                 1 for j in self.db.get_running_jobs() if j.target_assigned == "mac"
             )
+            ext_slots, _ext_names = self._get_active_external_slots(mac_snap.id or "mac")
             max_conc = self.db.get_setting_int("mac_max_concurrency", 2)
             min_free = self.db.get_setting_int("mac_min_free_mem_mb", 2048)
             mem_ok = mac_snap.mem_available_mb is None or mac_snap.mem_available_mb >= min_free
-            if running_mac < max_conc and mem_ok:
+            if (running_mac + ext_slots) < max_conc and mem_ok:
                 return "mac"
         return "5080"
 
@@ -248,7 +270,16 @@ class ClusterScheduler:
         if not mac_snap.online:
             return False, "queued", "Mac mini 当前离线"
         max_conc = self.db.get_setting_int("mac_max_concurrency", 2)
-        if running_mac_count >= max_conc:
+        ext_slots, ext_names = self._get_active_external_slots(mac_snap.id or "mac")
+        effective_slots = max(0, max_conc - ext_slots)
+        if running_mac_count >= effective_slots:
+            if ext_slots > 0:
+                who = "、".join(ext_names[:2]) or "外部服务"
+                return (
+                    False,
+                    "blocked_external",
+                    f"礼让中：Mac 外部任务「{who}」正在运行（占 {ext_slots}/{max_conc} 槽位）",
+                )
             return False, "queued", f"Mac 并发槽位已满 ({running_mac_count}/{max_conc})"
         min_free = self.db.get_setting_int("mac_min_free_mem_mb", 2048)
         if mac_snap.mem_available_mb is not None and mac_snap.mem_available_mb < min_free:

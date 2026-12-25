@@ -65,7 +65,40 @@ chmod 600 ~/.config/antigravity-cluster-hub/cluster.toml
 .venv/bin/python -m cluster_hub.daemon
 ```
 
-### 4. 安全说明
+### 4. Mac 远端服务与公有云任务双轨接入（v0.6.0）
+
+支持两种方式将 Mac 侧由公有云项目调度的本地算力与常驻服务纳入监管、甘特图投影与防撞车体系：
+
+1. **轨道 A：SSH 零侵入探活与远程软控制**  
+   在 `~/.config/antigravity-cluster-hub/cluster.toml` 中追加 `service_manager = "launchd" | "docker" | "process"` 的 `[[external_workers]]` 条目（参考 `cluster.toml.example`）。
+   - `launchd` / `docker` 支持白名单软控制（`POST /api/workers/control`），内置保护规则硬拒绝包含 `rustdesk` 或 `cluster-hub-daemon` 的任何标识。
+   - `reserves_slot` 默认为 `false`（显式 opt-in），仅对真正独占算力槽位的 Worker 设为 `true`，防止常驻底座服务永久占死 Mac 槽位。
+2. **轨道 B：轻量 HTTP 心跳上报 API（零配置上墙）**  
+   任意公有云 Webhook 或 Mac 脚本可定期上报实时任务名、进度与 ETA（支持 TTL 自动过期，上限 300s；未知动态 ID 仅只读展示，不会抢占调度槽位）：
+   ```bash
+   # 上报 / 刷新任务状态
+   curl -X POST "http://<primary-host>:18790/api/external/heartbeat" \
+     -H "Authorization: Bearer <api_token>" \
+     -H "Content-Type: application/json" \
+     -d '{
+       "id": "ext-mac-demo-job",
+       "node_id": "mac",
+       "human_title": "云端调度推理任务",
+       "source_kind": "cloud_web",
+       "source_host": "public_cloud",
+       "status": "active",
+       "active_task": "batch-042",
+       "progress_percent": 55,
+       "eta_sec": 300,
+       "ttl_sec": 90
+     }'
+
+   # 任务结束后即时注销
+   curl -X DELETE "http://<primary-host>:18790/api/external/heartbeat/ext-mac-demo-job" \
+     -H "Authorization: Bearer <api_token>"
+   ```
+
+### 5. 安全说明
 - 默认仅允许环回地址免鉴权；局域网 / Tailscale 客户端（如副机薄客户端）必须同时满足 `allowed_cidrs` 白名单与 `~/.local/share/antigravity-cluster-hub/api.token` 的 `Bearer` 鉴权。
 - 切勿将 Daemon 端口 `:18790` 暴露至公网，切勿将 `cluster.toml` 或 `api.token` 提交到版本控制。
 

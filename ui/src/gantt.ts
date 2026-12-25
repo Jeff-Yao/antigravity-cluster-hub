@@ -65,6 +65,14 @@ export interface GanttExternalActivity {
   direction?: string;
   queue_running?: number;
   queue_pending?: number;
+  cpu_percent?: number;
+  mem_mb?: number;
+  progress_percent?: number | null;
+  eta_sec?: number | null;
+  active_task?: string;
+  reserves_slot?: boolean;
+  source_origin?: 'probe' | 'heartbeat';
+  updated_at?: number;
 }
 
 export interface GanttScheduledTask {
@@ -181,7 +189,7 @@ function laneKeyForJob(job: GanttJob, lanes: LaneDef[]): string {
   if (tgt === primaryId || tgt === '5080') {
     return isGpu ? `${primaryId}:gpu` : `${primaryId}:cpu`;
   }
-  const sec = lanes.find((l) => l.nodeId === tgt && l.kind === 'secondary');
+  const sec = lanes.find((l) => l.kind === 'secondary' && (l.nodeId === tgt || tgt === 'mac'));
   if (sec) return sec.key;
   return isGpu ? `${primaryId}:gpu` : `${primaryId}:cpu`;
 }
@@ -231,7 +239,7 @@ export function renderGanttHTML(opts: GanttOptions): string {
   }
 
   // External GPU occupation bars projected onto the primary GPU swimlane (read-only)
-  const extGpuItems: Array<{
+  interface ExtBarItem {
     id: string;
     title: string;
     meta: string;
@@ -239,11 +247,24 @@ export function renderGanttHTML(opts: GanttOptions): string {
     startTs: number;
     durSec: number;
     slot: number;
-  }> = [];
+    progressPct?: number;
+    cls: string;
+    readonlyReason: string;
+  }
+  const extGpuItems: ExtBarItem[] = [];
+  const extByLane = new Map<string, ExtBarItem[]>();
   const activeExtOnPrimary = externalActivities.filter(
     (a) => a.node_id === primaryId && (a.status === 'active' || a.status === 'queued'),
   );
   const extSpanSec = Math.max(900, Math.round(windowSec * 0.14));
+  const computeExtDurSec = (a: GanttExternalActivity): number => {
+    if (a.eta_sec != null && a.eta_sec > 0) {
+      const elapsed = a.updated_at && a.updated_at > 0 ? Math.max(0, nowTs - a.updated_at) : 0;
+      const rem = a.eta_sec - elapsed;
+      return Math.max(300, Math.min(windowSec, Math.round(rem > 0 ? rem : 300)));
+    }
+    return extSpanSec;
+  };
   const managedGpuMaxSlot = (grouped.get(`${primaryId}:gpu`) || []).reduce(
     (acc, j) => Math.max(acc, (j.slot_index ?? 0) + 1),
     0,
@@ -253,14 +274,19 @@ export function renderGanttHTML(opts: GanttOptions): string {
       const vramTxt = a.vram_mb > 0 ? `${(a.vram_mb / 1024).toFixed(1)}G` : a.status === 'queued' ? '排队' : '活跃';
       const smMatch = (a.detail || '').match(/SM\s*\d+%/i);
       const smTxt = smMatch ? `${smMatch[0].replace(/\s+/g, ' ')} · ` : '';
+      const pVal = a.progress_percent != null ? Math.max(0, Math.min(100, a.progress_percent)) : undefined;
+      const progTxt = pVal != null ? `${Math.round(pVal)}% · ` : '';
       extGpuItems.push({
         id: a.id,
         title: `🔒 外部占卡 · ${a.human_title}`,
-        meta: `${smTxt}${vramTxt} · 只读`,
+        meta: `${progTxt}${smTxt}${vramTxt} · 只读`,
         tip: `外部占卡（只读）\n${a.human_title}\n${a.direction || ''}\n${a.detail || ''}${a.vram_mb > 0 ? `\n显存: ${a.vram_mb} MiB` : ''}`,
         startTs: nowTs,
-        durSec: extSpanSec,
+        durSec: computeExtDurSec(a),
         slot: managedGpuMaxSlot + idx,
+        progressPct: pVal,
+        cls: 'external-occ',
+        readonlyReason: '外部占卡服务为只读参考（非托管队列任务），不可直接拖拽',
       });
     });
   } else if (primaryExternalVramMb > vramGuardThresholdMb) {
@@ -272,7 +298,50 @@ export function renderGanttHTML(opts: GanttOptions): string {
       startTs: nowTs,
       durSec: extSpanSec,
       slot: managedGpuMaxSlot,
+      cls: 'external-occ',
+      readonlyReason: '外部占卡服务为只读参考（非托管队列任务），不可直接拖拽',
     });
+  }
+  extByLane.set(`${primaryId}:gpu`, extGpuItems);
+
+  let totalSecExtCount = 0;
+  for (const l of lanes) {
+    if (l.kind !== 'secondary') continue;
+    const secActs = externalActivities.filter(
+      (a) => (a.node_id === l.nodeId || a.node_id === 'mac') && (a.status === 'active' || a.status === 'queued'),
+    );
+    if (!secActs.length) continue;
+    const managedMaxSlot = (grouped.get(l.key) || []).reduce(
+      (acc, j) => Math.max(acc, (j.slot_index ?? 0) + 1),
+      0,
+    );
+    const bars: ExtBarItem[] = secActs.map((a, idx) => {
+      const pVal = a.progress_percent != null ? Math.max(0, Math.min(100, a.progress_percent)) : undefined;
+      const metaBits: string[] = [];
+      if (pVal != null) metaBits.push(`${Math.round(pVal)}%`);
+      if (a.cpu_percent && a.cpu_percent > 0) metaBits.push(`CPU ${Math.round(a.cpu_percent)}%`);
+      if (a.mem_mb && a.mem_mb > 0) {
+        metaBits.push(a.mem_mb >= 1024 ? `${(a.mem_mb / 1024).toFixed(1)}G` : `${a.mem_mb}M`);
+      }
+      if (a.reserves_slot) metaBits.push('占槽');
+      metaBits.push('只读');
+      const originTxt = a.source_origin === 'heartbeat' ? '实时上报' : 'SSH 探活';
+      const tip = `Mac 外部算力（只读 · ${originTxt}）\n${a.human_title}${a.active_task ? `\n当前任务: ${a.active_task}` : ''}\n${a.direction || ''}\n${a.detail || ''}`;
+      return {
+        id: a.id,
+        title: `☁️ ${a.human_title}${a.active_task ? ` · ${a.active_task}` : ''}`,
+        meta: metaBits.join(' · '),
+        tip,
+        startTs: nowTs,
+        durSec: computeExtDurSec(a),
+        slot: managedMaxSlot + idx,
+        progressPct: pVal,
+        cls: 'external-occ external-sec',
+        readonlyReason: 'Mac 外部算力/公有云任务为只读投影，如需启停请使用下方来源面板按钮',
+      };
+    });
+    extByLane.set(l.key, bars);
+    totalSecExtCount += bars.length;
   }
 
   // Scheduled system tasks (systemd timers & crontab) in a dedicated read-only lane
@@ -428,7 +497,7 @@ export function renderGanttHTML(opts: GanttOptions): string {
             const laneJobs = (grouped.get(lane.key) || []).sort(
               (a, b) => (a.projected_start_at ?? a.created_at) - (b.projected_start_at ?? b.created_at),
             );
-            const laneExtBars = lane.kind === 'gpu' ? extGpuItems : [];
+            const laneExtBars = extByLane.get(lane.key) || [];
             const maxJobSlot = laneJobs.reduce((acc, j) => Math.max(acc, j.slot_index ?? 0), 0);
             const maxExtSlot = laneExtBars.reduce((acc, e) => Math.max(acc, e.slot), 0);
             const rowHeight = Math.max(54, 46 + Math.max(maxJobSlot, maxExtSlot) * 34);
@@ -489,11 +558,12 @@ export function renderGanttHTML(opts: GanttOptions): string {
                             const width = Math.max(18, Math.min(100 - left, right - left));
                             const slotTop = 8 + ext.slot * 34;
                             return `
-                              <div class="gantt-bar external-occ readonly"
+                              <div class="gantt-bar ${esc(ext.cls)} readonly"
                                    data-readonly="1"
-                                   data-readonly-reason="外部占卡服务为只读参考（非托管队列任务），不可直接拖拽"
+                                   data-readonly-reason="${esc(ext.readonlyReason)}"
                                    style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;top:${slotTop}px"
                                    title="${esc(ext.tip)}">
+                                ${ext.progressPct != null && ext.progressPct > 0 ? `<div class="gantt-bar-fill ext-fill" style="width:${ext.progressPct.toFixed(1)}%"></div>` : ''}
                                 <div class="gantt-bar-content">
                                   <span class="gantt-bar-title">${esc(ext.title)}</span>
                                   <span class="gantt-bar-meta">${esc(ext.meta)}</span>
@@ -510,7 +580,7 @@ export function renderGanttHTML(opts: GanttOptions): string {
           .join('')}
       </div>
       ${
-        activeJobs.length === 0 && extGpuItems.length === 0 && (!showScheduled || scheduledInWindow.length === 0)
+        activeJobs.length === 0 && extGpuItems.length === 0 && totalSecExtCount === 0 && (!showScheduled || scheduledInWindow.length === 0)
           ? `<div class="empty" style="padding:14px">当前窗口无运行、排队、外部占卡或计划任务。派遣任务后将在此自动生成动态 ETA 时间线并支持拖拽优化。</div>`
           : activeJobs.length === 0
             ? `<div class="empty" style="padding:10px 14px;font-size:11.5px">当前无托管排队任务（已展示外部占卡与系统计划任务只读参考）；提交排队任务后可在此拖拽调序与跨机改派。</div>`

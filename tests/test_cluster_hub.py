@@ -478,7 +478,7 @@ def test_lan_auth_middleware_and_worker_whitelist(tmp_path: Path) -> None:
     assert "external_activities" in r_ok.json()
     assert "recommendations" in r_ok.json()
     assert "schedule_events" in r_ok.json()
-    assert r_ok.json()["version"] == "0.5.2"
+    assert r_ok.json()["version"] == "0.6.0"
     assert "scheduled_tasks" in r_ok.json()
     assert "scheduled_tasks" in r_ok.json()["summary"]
 
@@ -562,11 +562,11 @@ def test_scenario_presets_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     called_cmds: list[list[str]] = []
 
-    def fake_run(cmd, **_kwargs):
+    def fake_run(cmd, _timeout=8.0):
         called_cmds.append(list(cmd))
-        return sp.CompletedProcess(cmd, 0, "", "")
+        return 0, "", ""
 
-    monkeypatch.setattr("cluster_hub.daemon.subprocess.run", fake_run)
+    monkeypatch.setattr("cluster_hub.daemon._run_cmd_sync", fake_run)
 
     db = ClusterDB(tmp_path)
     paused_job = db.create_job(SubmitJobRequest(title="night-job", command="echo ok", job_type="cpu", vram_gb=0))
@@ -797,7 +797,7 @@ def test_api_state_includes_scheduled_tasks(tmp_path: Path) -> None:
     r = client.get("/api/state")
     assert r.status_code == 200
     body = r.json()
-    assert body["version"] == "0.5.2"
+    assert body["version"] == "0.6.0"
     assert body["summary"]["scheduled_tasks"] == 1
     assert body["scheduled_tasks"][0]["title"] == "demo-job"
     assert body["scheduled_tasks"][0]["source"] == "systemd_timer"
@@ -979,3 +979,383 @@ def test_parse_nvidia_smi_pmon_and_active_gpu_activity() -> None:
     assert active_proc[0].status == "active"
     assert active_proc[0].vram_mb == 13500
     assert "SM 98%" in active_proc[0].detail
+
+
+def test_parse_remote_macos_workers_and_ollama_dedup() -> None:
+    from cluster_hub.config import ExternalWorkerConfig
+    from cluster_hub.telemetry import _has_ollama_worker, parse_remote_macos_workers
+
+    workers = [
+        ExternalWorkerConfig(
+            id="ext-mac-cloud-bot",
+            service_name="com.example.cloudbot",
+            service_manager="launchd",
+            launchd_plist="~/Library/LaunchAgents/com.example.cloudbot.plist",
+            human_title="Example Mac Cloud Bot",
+            source_kind="cloud_web",
+            source_host="public_cloud",
+            node_id="mac",
+            can_control=True,
+            process_pattern="cloudbot-runner",
+            cpu_active_threshold=15.0,
+        ),
+        ExternalWorkerConfig(
+            id="ext-mac-doc-engine",
+            service_name="docreader",
+            docker_container="example-docreader",
+            service_manager="docker",
+            human_title="Example Doc Engine",
+            source_kind="mac_service",
+            source_host="mac",
+            node_id="mac",
+            can_control=True,
+        ),
+        ExternalWorkerConfig(
+            id="ext-mac-ollama",
+            service_manager="process",
+            process_pattern="ollama serve",
+            match_keywords=["ollama"],
+            human_title="Ollama Local",
+            source_kind="mac_service",
+            source_host="mac",
+            node_id="mac",
+            can_control=False,
+        ),
+    ]
+    assert _has_ollama_worker(workers) is True
+    sections = {
+        "LAUNCHCTL": ["L|com.example.cloudbot|active"],
+        "DOCKER": ["/example-docreader|running"],
+        "PS": [
+            "1234 22.5 204800 /usr/local/bin/cloudbot-runner --poll",
+            "5678 99.0 102400 bash -lc cd ~/cluster-hub-jobs/job1 && cloudbot-runner",
+            "9999 0.5 65536 /opt/homebrew/bin/ollama serve",
+        ],
+        "HTTP": ["ext-mac-cloud-bot|200"],
+        "LOGS": ["ext-mac-cloud-bot|polling ok"],
+    }
+    acts = parse_remote_macos_workers(
+        workers=workers,
+        sections=sections,
+        ollama_models=["qwen3:8b"],
+        host_label_fn=lambda k: {"public_cloud": "公有云", "mac": "Mac"}.get(k, k),
+        node_id="mac",
+        now=1700000000.0,
+    )
+    by_id = {a.id: a for a in acts}
+    # Managed cluster-hub-jobs process must be excluded from cloudbot CPU aggregation
+    assert by_id["ext-mac-cloud-bot"].status == "active"
+    assert by_id["ext-mac-cloud-bot"].cpu_percent == 22.5
+    assert by_id["ext-mac-cloud-bot"].mem_mb == 200
+    assert by_id["ext-mac-cloud-bot"].can_control is True
+    assert by_id["ext-mac-doc-engine"].status == "idle"
+    assert by_id["ext-mac-doc-engine"].can_control is True
+    assert by_id["ext-mac-ollama"].status == "active"
+    assert "qwen3:8b" in by_id["ext-mac-ollama"].detail
+    assert by_id["ext-mac-ollama"].can_control is False
+
+
+def test_external_heartbeat_ttl_merge_and_authority(tmp_path: Path) -> None:
+    from cluster_hub.config import ExternalWorkerConfig, RemoteNodeConfig
+    from cluster_hub.models import ExternalActivity, ExternalHeartbeatRequest
+
+    cfg = _sample_config()
+    cfg.remote_nodes.append(
+        RemoteNodeConfig(id="mac-worker", label="Mac Worker", role="compute", ssh_host="mac-worker", platform="macos")
+    )
+    cfg.external_workers.append(
+        ExternalWorkerConfig(
+            id="ext-mac-bot",
+            service_name="com.example.bot",
+            service_manager="launchd",
+            launchd_plist="~/Library/LaunchAgents/com.example.bot.plist",
+            human_title="Configured Bot",
+            source_kind="cloud_web",
+            source_host="public_cloud",
+            node_id="mac-worker",
+            can_control=True,
+            reserves_slot=True,
+        )
+    )
+    db = ClusterDB(data_dir=tmp_path)
+    app = create_app(db=db, api_token="tok-hb-test-1234567890", config=cfg)
+    tc: TelemetryCollector = app.state.telemetry
+    tc._activities_by_node["mac-worker"] = [
+        ExternalActivity(
+            id="ext-mac-bot",
+            source_kind="cloud_web",
+            source_host="public_cloud",
+            direction="公有云 → Mac",
+            human_title="Configured Bot",
+            node_id="mac-worker",
+            status="idle",
+            can_control=True,
+            service_name="com.example.bot",
+            reserves_slot=True,
+            source_origin="probe",
+        )
+    ]
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        r1 = client.post(
+            "/api/external/heartbeat",
+            json={
+                "id": "ext-mac-bot",
+                "node_id": "5080",  # attempt to spoof node_id
+                "human_title": "Configured Bot",
+                "status": "active",
+                "active_task": "render-clip-42",
+                "progress_percent": 60,
+                "eta_sec": 300,
+                "ttl_sec": 60,
+                "reserves_slot": False,  # attempt to downgrade authoritative reserves_slot
+            },
+        )
+        assert r1.status_code == 200
+        merged = [a for a in tc.get_external_activities() if a.id == "ext-mac-bot"][0]
+        assert merged.status == "active"
+        assert merged.active_task == "render-clip-42"
+        assert merged.progress_percent == 60
+        assert merged.source_origin == "heartbeat"
+        assert merged.node_id == "mac-worker"
+        assert merged.can_control is True
+        assert merged.reserves_slot is True
+
+        # Unknown dynamic heartbeat is forced read-only and reserves_slot=False
+        r2 = client.post(
+            "/api/external/heartbeat",
+            json={
+                "id": "dyn-cloud-job-1",
+                "node_id": "mac",
+                "human_title": "Dynamic Cloud Job",
+                "status": "active",
+                "reserves_slot": True,
+                "ttl_sec": 60,
+            },
+        )
+        assert r2.status_code == 200
+        dyn = [a for a in tc.get_external_activities() if a.id == "dyn-cloud-job-1"][0]
+        assert dyn.can_control is False
+        assert dyn.reserves_slot is False
+        assert dyn.node_id == "mac-worker"
+
+        # Delete removes dynamic entry
+        r_del = client.delete("/api/external/heartbeat/dyn-cloud-job-1")
+        assert r_del.status_code == 200 and r_del.json()["removed"] is True
+        assert all(a.id != "dyn-cloud-job-1" for a in tc.get_external_activities())
+
+        # Monotonic TTL expiry removes expired heartbeat and falls back cleanly to probe bucket
+        with tc._lock:
+            tc._activities_by_node["mac-worker"] = [
+                ExternalActivity(
+                    id="ext-mac-bot",
+                    source_kind="cloud_web",
+                    source_host="public_cloud",
+                    direction="公有云 → Mac",
+                    human_title="Configured Bot",
+                    node_id="mac-worker",
+                    status="idle",
+                    can_control=True,
+                    service_name="com.example.bot",
+                    reserves_slot=True,
+                    source_origin="probe",
+                )
+            ]
+            act, _exp = tc._heartbeats["ext-mac-bot"]
+            tc._heartbeats["ext-mac-bot"] = (act, time.monotonic() - 1.0)
+        fallback = [a for a in tc.get_external_activities() if a.id == "ext-mac-bot"][0]
+        assert fallback.source_origin == "probe"
+        assert fallback.status == "idle"
+
+
+@pytest.mark.asyncio
+async def test_mac_external_slot_guard_estimator_and_auto_fallback(tmp_path: Path) -> None:
+    from cluster_hub.estimator import project_cluster_schedule
+    from cluster_hub.models import ExternalActivity
+
+    db = ClusterDB(data_dir=tmp_path)
+    db.set_setting("mac_max_concurrency", "2")
+    mac_node = NodeSnapshot(id="mac", label="Mac", role="compute", online=True, mem_available_mb=8192)
+    prim_node = NodeSnapshot(id="5080", label="GPU", role="compute", online=True, vram_free_mb=14000)
+
+    ext_acts = [
+        ExternalActivity(
+            id="ext-mac-a",
+            source_kind="cloud_web",
+            source_host="public_cloud",
+            direction="公有云 → Mac",
+            human_title="Cloud Job A",
+            node_id="mac",
+            status="active",
+            reserves_slot=True,
+            eta_sec=900,
+            updated_at=1000.0,
+        ),
+        ExternalActivity(
+            id="ext-mac-b",
+            source_kind="cloud_web",
+            source_host="public_cloud",
+            direction="公有云 → Mac",
+            human_title="Cloud Job B",
+            node_id="mac",
+            status="queued",
+            reserves_slot=True,
+            eta_sec=600,
+            updated_at=1000.0,
+        ),
+    ]
+
+    class SlotTelemetry:
+        def get_snapshot(self, node_id: str) -> NodeSnapshot:
+            return mac_node if node_id == "mac" else prim_node
+
+        def get_external_activities(self) -> list[ExternalActivity]:
+            return ext_acts
+
+        def get_active_external_slots(self, node_id: str) -> tuple[int, list[str]]:
+            if node_id == "mac":
+                return 2, ["Cloud Job A", "Cloud Job B"]
+            return 0, []
+
+        def get_gpu_lock_holder(self):
+            return None
+
+    sched = ClusterScheduler(db, SlotTelemetry())  # type: ignore[arg-type]
+    j_mac = db.create_job(SubmitJobRequest(title="Pinned Mac", command="echo hi", target="mac", job_type="cpu", vram_gb=0))
+    j_auto = db.create_job(SubmitJobRequest(title="Auto CPU", command="echo auto", target="auto", job_type="cpu", vram_gb=0))
+
+    assert sched._choose_target(j_auto, mac_node) == "5080"
+    can_run, next_status, reason = sched._check_mac_guard(mac_node, running_mac_count=0)
+    assert can_run is False
+    assert next_status == "blocked_external"
+    assert "占 2/2 槽位" in reason
+
+    # Recommendations must not suggest offloading to Mac when external slots fill capacity
+    recs = compute_recommendations([prim_node, mac_node], [j_auto], mac_max_concurrency=2, external_activities=ext_acts)
+    assert recs == []
+
+    # Estimator must push pinned Mac job start time to the earliest external slot release (1000 + 600 = 1600)
+    project_cluster_schedule(
+        jobs=[j_mac],
+        nodes=[prim_node, mac_node],
+        stats_map={},
+        settings={"mac_max_concurrency": "2"},
+        primary_node_id="5080",
+        secondary_node_id="mac",
+        now=1000.0,
+        external_activities=ext_acts,
+    )
+    assert j_mac.projected_start_at == pytest.approx(1600.0)
+
+
+def test_worker_control_whitelist_id_routing_and_rustdesk_guard(tmp_path: Path) -> None:
+    from cluster_hub.config import ExternalWorkerConfig, RemoteNodeConfig
+
+    cfg = _sample_config()
+    cfg.remote_nodes.append(
+        RemoteNodeConfig(id="mac-worker", label="Mac Worker", role="compute", ssh_host="mac-worker", platform="macos")
+    )
+    cfg.external_workers.extend(
+        [
+            ExternalWorkerConfig(
+                id="ext-rd-fake",
+                service_name="com.safe.alias",
+                docker_container="rustdesk-relay",
+                service_manager="docker",
+                human_title="Protected Lifeline",
+                node_id="mac-worker",
+                can_control=True,
+            ),
+            ExternalWorkerConfig(
+                id="ext-proc-only",
+                service_name="ollama",
+                service_manager="process",
+                process_pattern="ollama serve",
+                human_title="Process Only",
+                node_id="mac-worker",
+                can_control=True,
+            ),
+            ExternalWorkerConfig(
+                id="ext-self-daemon",
+                service_name="cluster-hub-daemon.service",
+                service_manager="systemd_user",
+                human_title="Self Daemon",
+                node_id=cfg.local_node.id,
+                can_control=True,
+            ),
+        ]
+    )
+    assert cfg.find_controllable_worker("ext-rd-fake") is None
+    assert cfg.find_controllable_worker("ext-proc-only") is None
+    assert cfg.find_controllable_worker("ext-self-daemon") is None
+
+    db = ClusterDB(data_dir=tmp_path)
+    app = create_app(db=db, api_token="tok-ctrl-1234567890", config=cfg)
+    with TestClient(app, client=("127.0.0.1", 50001)) as client:
+        for wid in ("ext-rd-fake", "ext-proc-only", "ext-self-daemon", "nonexistent"):
+            r = client.post("/api/workers/control", json={"worker_id": wid, "action": "pause"})
+            assert r.status_code == 403
+            assert "whitelist or protected" in r.json().get("detail", "")
+
+
+def test_telemetry_bucketed_lock_no_lost_update() -> None:
+    import threading
+    from cluster_hub.models import ExternalActivity, ExternalHeartbeatRequest
+
+    cfg = _sample_config()
+    tc = TelemetryCollector(get_managed_pgids=lambda: {}, config=cfg)
+    errors: list[Exception] = []
+
+    def writer_node(nid: str) -> None:
+        try:
+            for i in range(100):
+                with tc._lock:
+                    tc._activities_by_node[nid] = [
+                        ExternalActivity(
+                            id=f"{nid}-act",
+                            source_kind="local_webui",
+                            source_host="5080",
+                            direction="test",
+                            human_title=f"{nid}-{i}",
+                            node_id=nid,
+                            status="idle",
+                        )
+                    ]
+        except Exception as exc:
+            errors.append(exc)
+
+    def writer_hb() -> None:
+        try:
+            for i in range(100):
+                tc.upsert_heartbeat(
+                    ExternalHeartbeatRequest(
+                        id="hb-concurrent",
+                        node_id="mac",
+                        human_title=f"HB-{i}",
+                        status="active",
+                    )
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    def reader() -> None:
+        try:
+            for _ in range(100):
+                _ = tc.get_external_activities()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=writer_node, args=(cfg.local_node.id,)),
+        threading.Thread(target=writer_node, args=("mac-worker",)),
+        threading.Thread(target=writer_hb),
+        threading.Thread(target=reader),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    ids = {a.id for a in tc.get_external_activities()}
+    assert {f"{cfg.local_node.id}-act", "mac-worker-act", "hb-concurrent"}.issubset(ids)

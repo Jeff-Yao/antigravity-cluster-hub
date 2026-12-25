@@ -5,23 +5,25 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
-import subprocess
+import shlex
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
-from cluster_hub.config import ClusterConfig, get_cluster_config
+from cluster_hub.config import ClusterConfig, ExternalWorkerConfig, get_cluster_config
 from cluster_hub.db import ClusterDB, default_data_dir
 from cluster_hub.estimator import format_duration_short, project_cluster_schedule
 from cluster_hub.models import (
     ApplyScenarioRequest,
     BatchReassignRequest,
+    ExternalHeartbeatRequest,
     JobActionRequest,
     JobRecord,
     NodeSnapshot,
@@ -31,16 +33,20 @@ from cluster_hub.models import (
     SessionSummary,
     SubmitJobRequest,
     UpdateSettingsRequest,
+    WorkerControlByIdRequest,
     WorkerControlRequest,
 )
 from cluster_hub.progress import parse_progress_from_log
 from cluster_hub.scheduler import ClusterScheduler, compute_recommendations
 from cluster_hub.session_resolver import update_conversation_tags
-from cluster_hub.telemetry import TelemetryCollector
+from cluster_hub.telemetry import TelemetryCollector, _run_cmd_sync
 
 DEFAULT_HOST = os.environ.get("CLUSTER_HUB_HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.environ.get("CLUSTER_HUB_PORT", "18790"))
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.6.0"
+
+_SAFE_CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]*$")
 
 
 def load_or_create_api_token(data_dir: Path | None = None) -> str:
@@ -175,6 +181,119 @@ def create_app(
     scheduler = ClusterScheduler(store, telemetry)
     scheduler_ref.append(scheduler)
     bg_tasks: set[asyncio.Task[Any]] = set()
+    worker_ctrl_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_worker_lock(wid: str) -> asyncio.Lock:
+        lk = worker_ctrl_locks.get(wid)
+        if lk is None:
+            lk = asyncio.Lock()
+            worker_ctrl_locks[wid] = lk
+        return lk
+
+    async def _execute_worker_control(
+        w: ExternalWorkerConfig,
+        action: Literal["pause", "resume"],
+    ) -> tuple[bool, str]:
+        if w.service_manager == "systemd_user":
+            if not w.service_name:
+                return False, "missing service_name"
+            cmd_action = "stop" if action == "pause" else "start"
+            rc, _out, err = await asyncio.to_thread(
+                _run_cmd_sync, ["systemctl", "--user", cmd_action, w.service_name], 8.0
+            )
+            if rc != 0:
+                return False, f"systemctl {cmd_action} {w.service_name} failed: {err.strip()[:200]}"
+            return True, ""
+
+        rn = cfg.remote_by_id(cfg.canonical_node_id(w.node_id))
+        if not rn:
+            return False, f"remote node not found for worker {w.id} (node_id={w.node_id})"
+
+        if w.service_manager == "launchd":
+            lbl = (w.service_name or "").strip()
+            plist = (w.launchd_plist or "").strip()
+            if not lbl or not _SAFE_LABEL_RE.fullmatch(lbl):
+                return False, f"invalid launchd label: {lbl!r}"
+            if not plist or "\n" in plist or "\r" in plist or "\x00" in plist:
+                return False, "invalid or missing launchd_plist"
+            if plist.startswith("~/"):
+                plist_expr = '"$HOME"/' + shlex.quote(plist[2:])
+            else:
+                plist_expr = shlex.quote(plist)
+            q_lbl = shlex.quote(lbl)
+            if action == "pause":
+                remote_cmd = (
+                    f"UID_NUM=$(id -u); LBL={q_lbl}; PLIST={plist_expr}; "
+                    '/bin/launchctl bootout "gui/$UID_NUM/$LBL" 2>/dev/null '
+                    '|| /bin/launchctl bootout "gui/$UID_NUM" "$PLIST" 2>/dev/null '
+                    '|| true; exit 0'
+                )
+            else:
+                remote_cmd = (
+                    f"UID_NUM=$(id -u); LBL={q_lbl}; PLIST={plist_expr}; "
+                    'if [ ! -f "$PLIST" ]; then echo "plist not found: $PLIST" >&2; exit 2; fi; '
+                    '/bin/launchctl enable "gui/$UID_NUM/$LBL" 2>/dev/null || true; '
+                    'if /bin/launchctl print "gui/$UID_NUM/$LBL" >/dev/null 2>&1; then '
+                    '/bin/launchctl kickstart -k "gui/$UID_NUM/$LBL"; '
+                    'else /bin/launchctl bootstrap "gui/$UID_NUM" "$PLIST"; fi'
+                )
+            rc, _out, err = await asyncio.to_thread(
+                _run_cmd_sync,
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", rn.ssh_host, remote_cmd],
+                8.0,
+            )
+            if rc != 0:
+                return False, f"launchctl {action} {lbl} failed: {err.strip()[:200]}"
+            return True, ""
+
+        if w.service_manager == "docker":
+            cname = (w.docker_container or "").strip().lstrip("/")
+            if not cname or not _SAFE_CONTAINER_RE.fullmatch(cname):
+                return False, f"invalid docker_container: {cname!r}"
+            dact = "stop" if action == "pause" else "start"
+            q_name = shlex.quote(cname)
+            remote_cmd = (
+                'export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"; '
+                'DBIN=$(command -v docker || echo /usr/local/bin/docker); '
+                f'[ -x "$DBIN" ] || {{ echo "docker not found" >&2; exit 127; }}; '
+                f'"$DBIN" {dact} -- {q_name}'
+            )
+            rc, _out, err = await asyncio.to_thread(
+                _run_cmd_sync,
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", rn.ssh_host, remote_cmd],
+                8.0,
+            )
+            if rc != 0:
+                return False, f"docker {dact} {cname} failed: {err.strip()[:200]}"
+            return True, ""
+
+        return False, f"service_manager={w.service_manager} does not support remote control"
+
+    async def _handle_worker_control(
+        identifier: str,
+        action: Literal["pause", "resume"],
+    ) -> dict[str, Any]:
+        try:
+            worker = cfg.find_controllable_worker(identifier)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not worker:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Worker not in controllable whitelist or protected: {identifier}",
+            )
+        async with _get_worker_lock(worker.id):
+            ok, err_msg = await _execute_worker_control(worker, action)
+        if not ok:
+            raise HTTPException(status_code=500, detail=err_msg)
+        telemetry.trigger_refresh()
+        return {
+            "ok": True,
+            "worker_id": worker.id,
+            "service": worker.service_name or worker.docker_container,
+            "service_manager": worker.service_manager,
+            "action": action,
+        }
 
     def _spawn_bg(coro) -> None:
         t = asyncio.create_task(coro)
@@ -280,6 +399,7 @@ def create_app(
 
         stats_map = store.get_all_duration_stats()
         sec_node = cfg.secondary_compute_node()
+        ext_acts = telemetry.get_external_activities()
         project_cluster_schedule(
             jobs=jobs,
             nodes=nodes,
@@ -288,6 +408,7 @@ def create_app(
             primary_node_id=cfg.local_node.id,
             secondary_node_id=sec_node.id if sec_node else None,
             primary_cpu_slots=cfg.local_node.cpu_slots,
+            external_activities=ext_acts,
         )
 
         for n in nodes:
@@ -304,10 +425,9 @@ def create_app(
                 if j.status in ("queued", "blocked_external")
                 and (j.target_assigned == n.id or (j.target_assigned is None and j.target_requested == n.id))
             )
-        ext_acts = telemetry.get_external_activities()
         scheduled_tasks = telemetry.get_scheduled_tasks()
         mac_conc = int(settings.get("mac_max_concurrency", "2") or 2)
-        recs = compute_recommendations(nodes, jobs, mac_max_concurrency=mac_conc)
+        recs = compute_recommendations(nodes, jobs, mac_max_concurrency=mac_conc, external_activities=ext_acts)
         sessions = aggregate_sessions(jobs)
         events = store.list_schedule_events(limit=20)
         duration_stats_summary = [
@@ -494,31 +614,23 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Unsupported action: {act}")
         return {"ok": True, "job": updated.model_dump() if updated else None}
 
+    @app.post("/api/external/heartbeat")
+    async def upsert_external_heartbeat(req: ExternalHeartbeatRequest) -> dict[str, Any]:
+        act = telemetry.upsert_heartbeat(req)
+        return {"ok": True, "activity": act.model_dump()}
+
+    @app.delete("/api/external/heartbeat/{activity_id}")
+    async def delete_external_heartbeat(activity_id: str) -> dict[str, Any]:
+        removed = telemetry.remove_heartbeat(activity_id)
+        return {"ok": True, "removed": removed}
+
+    @app.post("/api/workers/control")
+    async def control_worker_by_id(req: WorkerControlByIdRequest) -> dict[str, Any]:
+        return await _handle_worker_control(req.worker_id, req.action)
+
     @app.post("/api/workers/{service_name}/control")
     async def control_worker(service_name: str, req: WorkerControlRequest) -> dict[str, Any]:
-        whitelist = cfg.controllable_worker_services()
-        if service_name not in whitelist:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Service not in controllable whitelist: {service_name}",
-            )
-        cmd_action = "stop" if req.action == "pause" else "start"
-        try:
-            proc = subprocess.run(
-                ["systemctl", "--user", cmd_action, service_name],
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-        if proc.returncode != 0:
-            raise HTTPException(
-                status_code=500,
-                detail=f"systemctl {cmd_action} {service_name} failed: {proc.stderr.strip()[:200]}",
-            )
-        telemetry.trigger_refresh()
-        return {"ok": True, "service": service_name, "action": req.action}
+        return await _handle_worker_control(service_name, req.action)
 
     @app.post("/api/nodes/{node_id}/pause")
     async def pause_node(node_id: str, req: PauseNodeRequest) -> dict[str, Any]:
@@ -532,22 +644,23 @@ def create_app(
         scenario = req.scenario
         actions: list[str] = []
         warnings: list[str] = []
-        worker_cmd = "start" if scenario == "service" else "stop"
+        worker_action: Literal["pause", "resume"] = "resume" if scenario == "service" else "pause"
         worker_verb = "恢复" if scenario == "service" else "暂停"
-        for svc in sorted(cfg.controllable_worker_services()):
-            try:
-                proc = subprocess.run(
-                    ["systemctl", "--user", worker_cmd, svc],
-                    capture_output=True,
-                    text=True,
-                    timeout=10.0,
-                )
-                if proc.returncode == 0:
-                    actions.append(f"{worker_verb} {svc}")
-                else:
-                    warnings.append(f"{svc}: {proc.stderr.strip()[:120] or f'exit={proc.returncode}'}")
-            except (OSError, subprocess.SubprocessError) as exc:
-                warnings.append(f"{svc}: {exc}")
+        target_workers = [
+            w
+            for w in cfg.external_workers
+            if cfg.is_same_node(w.node_id, cfg.local_node.id)
+            and w.source_kind == "cloud_web"
+            and w.can_control
+            and cfg.find_controllable_worker(w.id) is not None
+        ]
+        for w in target_workers:
+            async with _get_worker_lock(w.id):
+                ok, err_msg = await _execute_worker_control(w, worker_action)
+            if ok:
+                actions.append(f"{worker_verb} {w.service_name or w.id}")
+            else:
+                warnings.append(f"{w.service_name or w.id}: {err_msg[:120]}")
 
         store.set_setting("paused_5080", "0")
         store.set_setting("paused_mac", "0")

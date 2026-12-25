@@ -5,7 +5,7 @@ import shlex
 import time
 from typing import Any
 
-from cluster_hub.models import EtaConfidence, JobRecord, NodeSnapshot
+from cluster_hub.models import EtaConfidence, ExternalActivity, JobRecord, NodeSnapshot
 
 _HEX_OR_NUM_RE = re.compile(r"^[0-9a-f]{8,}$|^\d{5,}$")
 _TIMESTAMP_RE = re.compile(r"\d{4}[-_]?\d{2}[-_]?\d{2}(?:[T_-]\d{2}[:_]?\d{2}[:_]?\d{2})?")
@@ -112,6 +112,7 @@ def project_cluster_schedule(
     secondary_node_id: str | None = "mac",
     primary_cpu_slots: int = 2,
     now: float | None = None,
+    external_activities: list[ExternalActivity] | None = None,
 ) -> list[JobRecord]:
     """Simulate slot-aware start/end times for running and pending jobs."""
     ts_now = time.time() if now is None else now
@@ -135,6 +136,31 @@ def project_cluster_schedule(
         sec_node = nodes_by_id.get(secondary_node_id)
         if sec_node and (sec_node.paused or not sec_node.online):
             sec_slots = [ts_now + 600.0] * len(sec_slots)
+
+    # Reserve secondary (Mac) slot cursors for active/queued external activities opting into reserves_slot
+    if secondary_node_id and external_activities:
+        seen_ext: set[str] = set()
+        reserved = 0
+        for act in external_activities:
+            if reserved >= mac_conc:
+                break
+            if act.id in seen_ext:
+                continue
+            if not act.reserves_slot or act.status not in ("active", "queued"):
+                continue
+            if act.node_id not in (secondary_node_id, "mac"):
+                continue
+            seen_ext.add(act.id)
+            if act.eta_sec and act.eta_sec > 0 and act.updated_at > 0:
+                release_at = act.updated_at + float(act.eta_sec)
+            elif act.eta_sec and act.eta_sec > 0:
+                release_at = ts_now + float(act.eta_sec)
+            else:
+                release_at = ts_now + 1800.0
+            release_at = max(release_at, ts_now + 60.0)
+            idx = min(range(len(sec_slots)), key=lambda i: sec_slots[i])
+            sec_slots[idx] = max(sec_slots[idx], release_at)
+            reserved += 1
 
     def _pick_lane(job: JobRecord, target: str) -> list[float]:
         is_gpu = job.job_type == "gpu" or job.vram_gb > 0

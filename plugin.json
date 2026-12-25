@@ -1,7 +1,7 @@
 {
   "name": "antigravity-cluster-hub",
   "displayName": "Cluster Hub 集群算力与队列",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "监控多节点异构 GPU/CPU/NAS 集群实时状态，提供动态 ETA 自优化、交互式甘特图拖拽排期与跨 Session 队列调度。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

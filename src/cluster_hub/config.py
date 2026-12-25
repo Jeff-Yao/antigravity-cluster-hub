@@ -39,9 +39,28 @@ class RemoteNodeConfig(BaseModel):
     slots: int = Field(default=2, ge=1, le=16)
 
 
+_PROTECTED_TOKENS = ("rustdesk", "cluster-hub-daemon")
+
+
+def _is_protected_worker(w: "ExternalWorkerConfig") -> bool:
+    """Return True if any worker identifier matches a protected lifeline service."""
+    fields = (
+        w.id,
+        w.service_name,
+        w.docker_container,
+        w.launchd_plist,
+        w.process_pattern,
+    )
+    for raw in fields:
+        low = (raw or "").casefold()
+        if any(tok in low for tok in _PROTECTED_TOKENS):
+            return True
+    return False
+
+
 class ExternalWorkerConfig(BaseModel):
     id: str
-    service_name: str
+    service_name: str = ""
     human_title: str
     source_kind: SourceKind = "local_webui"
     source_host: str = "primary"
@@ -56,6 +75,15 @@ class ExternalWorkerConfig(BaseModel):
     active_hint: str = "Active"
     queue_url: str = ""
     is_comfyui: bool = False
+    # v0.6.0 cross-node remote worker probe & control fields
+    service_manager: Literal["systemd_user", "launchd", "docker", "process", "heartbeat"] = "systemd_user"
+    launchd_plist: str = ""
+    launchd_domain: Literal["gui", "user"] = "gui"
+    process_pattern: str = ""
+    docker_container: str = ""
+    health_url: str = ""
+    cpu_active_threshold: float = Field(default=15.0, ge=0.0, le=1000.0)
+    reserves_slot: bool = False
 
 
 class ProcessLabelRule(BaseModel):
@@ -110,8 +138,58 @@ class ClusterConfig(BaseModel):
                 return r
         return None
 
+    def canonical_node_id(self, node_id: str) -> str:
+        raw = (node_id or "").strip()
+        if not raw:
+            return self.local_node.id
+        if raw in self.all_node_ids():
+            return raw
+        if raw == "5080":
+            return self.local_node.id
+        if raw == "mac":
+            sec = self.secondary_compute_node()
+            if sec:
+                return sec.id
+        return raw
+
+    def is_same_node(self, a: str, b: str) -> bool:
+        return self.canonical_node_id(a) == self.canonical_node_id(b)
+
+    def find_worker(self, identifier: str) -> ExternalWorkerConfig | None:
+        ident = (identifier or "").strip()
+        if not ident:
+            return None
+        for w in self.external_workers:
+            if w.id == ident:
+                return w
+        matches = [w for w in self.external_workers if w.service_name and w.service_name == ident]
+        if len(matches) > 1:
+            distinct_nodes = {self.canonical_node_id(w.node_id) for w in matches}
+            if len(distinct_nodes) > 1 or len(matches) > 1:
+                raise ValueError(f"Ambiguous service_name '{ident}': matches multiple workers")
+        return matches[0] if matches else None
+
+    def find_controllable_worker(self, identifier: str) -> ExternalWorkerConfig | None:
+        w = self.find_worker(identifier)
+        if not w:
+            return None
+        if not w.can_control:
+            return None
+        if w.service_manager in ("process", "heartbeat"):
+            return None
+        if _is_protected_worker(w):
+            return None
+        return w
+
     def controllable_worker_services(self) -> frozenset[str]:
-        return frozenset(w.service_name for w in self.external_workers if w.can_control and w.service_name)
+        return frozenset(
+            w.service_name
+            for w in self.external_workers
+            if w.can_control
+            and w.service_name
+            and w.service_manager not in ("process", "heartbeat")
+            and not _is_protected_worker(w)
+        )
 
     def excluded_activity_labels(self) -> set[str]:
         out = {r.label for r in self.process_label_rules if r.exclude_from_activity}

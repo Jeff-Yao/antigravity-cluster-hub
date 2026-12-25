@@ -213,7 +213,17 @@ def _format_status_summary(state: dict[str, Any]) -> str:
     if ext:
         lines.append("\n### 公有云 & 本地服务")
         for a in ext:
-            lines.append(f"- **[{a['direction']}] {a['human_title']}** ({a['status']}): {a['detail']}")
+            extra_bits: list[str] = []
+            if a.get("source_origin") == "heartbeat":
+                extra_bits.append("📡 实时上报")
+            if a.get("progress_percent") is not None:
+                extra_bits.append(f"{round(float(a['progress_percent']))}%")
+            if a.get("cpu_percent"):
+                extra_bits.append(f"CPU {a['cpu_percent']}%")
+            if a.get("mem_mb"):
+                extra_bits.append(f"内存 {round(float(a['mem_mb']) / 1024, 1)}G" if a["mem_mb"] >= 1024 else f"内存 {a['mem_mb']}MB")
+            meta_txt = f" [{' · '.join(extra_bits)}]" if extra_bits else ""
+            lines.append(f"- **[{a['direction']}] {a['human_title']}** ({a['status']}){meta_txt}: {a['detail']}")
 
     s = state.get("summary", {})
     lines.append(
@@ -263,7 +273,7 @@ mcp = MCPServer(
     name="cluster-hub",
     title="Cluster Hub 集群算力与队列",
     instructions="监控多节点异构集群与外部 Worker，提供动态 ETA 预测、甘特图拖拽排期与跨 Session 队列调度。",
-    version="0.5.2",
+    version="0.6.0",
 )
 
 
@@ -495,7 +505,7 @@ def app_batch_reassign(job_ids: list[str], target: str) -> types.CallToolResult:
 
 @mcp.tool(name="app_control_worker", meta=APP_ONLY_META)
 def app_control_worker(service_name: str, action: str) -> types.CallToolResult:
-    res = _api_request("POST", f"/api/workers/{service_name}/control", json_body={"action": action})
+    res = _api_request("POST", "/api/workers/control", json_body={"worker_id": service_name, "action": action})
     return _tool_result(f"{service_name}:{action}", res, is_error=not res.get("ok"))
 
 
