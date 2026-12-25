@@ -485,19 +485,27 @@ def create_app(
 
     @app.post("/api/jobs/batch_reassign")
     async def batch_reassign(req: BatchReassignRequest) -> dict[str, Any]:
-        updated: list[dict[str, Any]] = []
+        targets: list[JobRecord] = []
         for jid in req.job_ids:
             job = store.get_job(jid)
             if job and job.status in ("queued", "blocked_external", "paused"):
-                u = store.update_job(
-                    jid,
-                    target_requested=req.target,
-                    target_assigned=req.target,
-                    status="queued" if job.status == "blocked_external" else job.status,
-                    block_reason="",
-                )
-                if u:
-                    updated.append(u.model_dump())
+                if req.target == "mac" and (not job.migratable or job.job_type == "gpu" or job.vram_gb > 0):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"GPU/不可迁移任务「{job.title}」无法改派至 Mac",
+                    )
+                targets.append(job)
+        updated: list[dict[str, Any]] = []
+        for job in targets:
+            u = store.update_job(
+                job.id,
+                target_requested=req.target,
+                target_assigned=req.target,
+                status="queued" if job.status == "blocked_external" else job.status,
+                block_reason="",
+            )
+            if u:
+                updated.append(u.model_dump())
         return {"ok": True, "updated": updated}
 
     @app.post("/api/schedule/plan")
@@ -579,6 +587,11 @@ def create_app(
             if job.status not in ("queued", "blocked_external", "paused"):
                 raise HTTPException(status_code=400, detail=f"Cannot reassign job in status={job.status}")
             new_target = "5080" if act == "reassign_5080" else "mac"
+            if new_target == "mac" and (not job.migratable or job.job_type == "gpu" or job.vram_gb > 0):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"GPU/不可迁移任务「{job.title}」无法改派至 Mac",
+                )
             updated = store.update_job(
                 job_id,
                 target_requested=new_target,
