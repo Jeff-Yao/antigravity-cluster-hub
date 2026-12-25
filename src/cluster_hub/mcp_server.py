@@ -196,7 +196,14 @@ def _format_status_summary(state: dict[str, Any]) -> str:
             parts.append(f"CPU {n['cpu_percent']}%")
         if n.get("mem_total_mb"):
             parts.append(f"内存可用 {n.get('mem_available_mb', 0)}/{n['mem_total_mb']} MiB")
-        if n.get("disk_total_gb"):
+        disks = n.get("disks") or []
+        if len(disks) > 1:
+            disk_items = [
+                f"{d.get('label') or d.get('mount')} 余{d.get('free_gb', 0)}/{d.get('total_gb', 0)}G"
+                for d in disks
+            ]
+            parts.append("磁盘: " + ", ".join(disk_items))
+        elif n.get("disk_total_gb"):
             parts.append(f"磁盘余 {n.get('disk_free_gb', 0)}/{n['disk_total_gb']} GB ({n.get('disk_mount', '')})")
         if n.get("role") == "compute":
             parts.append(f"运行 {n.get('running_jobs', 0)} / 排队 {n.get('queued_jobs', 0)}")
@@ -256,7 +263,7 @@ mcp = MCPServer(
     name="cluster-hub",
     title="Cluster Hub 集群算力与队列",
     instructions="监控多节点异构集群与外部 Worker，提供动态 ETA 预测、甘特图拖拽排期与跨 Session 队列调度。",
-    version="0.5.0",
+    version="0.5.1",
 )
 
 

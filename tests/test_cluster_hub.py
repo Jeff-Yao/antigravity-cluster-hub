@@ -478,7 +478,7 @@ def test_lan_auth_middleware_and_worker_whitelist(tmp_path: Path) -> None:
     assert "external_activities" in r_ok.json()
     assert "recommendations" in r_ok.json()
     assert "schedule_events" in r_ok.json()
-    assert r_ok.json()["version"] == "0.5.0"
+    assert r_ok.json()["version"] == "0.5.1"
     assert "scheduled_tasks" in r_ok.json()
     assert "scheduled_tasks" in r_ok.json()["summary"]
 
@@ -797,7 +797,141 @@ def test_api_state_includes_scheduled_tasks(tmp_path: Path) -> None:
     r = client.get("/api/state")
     assert r.status_code == 200
     body = r.json()
-    assert body["version"] == "0.5.0"
+    assert body["version"] == "0.5.1"
     assert body["summary"]["scheduled_tasks"] == 1
     assert body["scheduled_tasks"][0]["title"] == "demo-job"
     assert body["scheduled_tasks"][0]["source"] == "systemd_timer"
+
+
+def test_parse_linux_lsblk_disks() -> None:
+    import json
+    from types import SimpleNamespace
+    from cluster_hub.telemetry import parse_linux_lsblk_disks
+
+    raw = json.dumps(
+        {
+            "blockdevices": [
+                {
+                    "name": "loop0",
+                    "type": "loop",
+                    "size": 1024,
+                    "fstype": "squashfs",
+                    "mountpoint": "/snap/demo/1",
+                    "model": None,
+                    "tran": None,
+                    "rota": False,
+                },
+                {
+                    "name": "nvme1n1",
+                    "type": "disk",
+                    "size": 1000 * 1024**3,
+                    "fstype": None,
+                    "mountpoint": None,
+                    "model": "NVMe-Sys",
+                    "tran": "nvme",
+                    "rota": False,
+                    "children": [
+                        {
+                            "name": "nvme1n1p1",
+                            "type": "part",
+                            "size": 1024**3,
+                            "fstype": "vfat",
+                            "mountpoint": "/boot/efi",
+                        },
+                        {
+                            "name": "nvme1n1p2",
+                            "type": "part",
+                            "size": 950 * 1024**3,
+                            "fstype": "ext4",
+                            "mountpoint": "/",
+                        },
+                    ],
+                },
+                {
+                    "name": "nvme0n1",
+                    "type": "disk",
+                    "size": 2000 * 1024**3,
+                    "fstype": None,
+                    "mountpoint": None,
+                    "model": "NVMe-Data",
+                    "tran": "nvme",
+                    "rota": False,
+                    "children": [
+                        {
+                            "name": "nvme0n1p1",
+                            "type": "part",
+                            "size": 1900 * 1024**3,
+                            "fstype": "ext4",
+                            "mountpoint": "/data",
+                        }
+                    ],
+                },
+                {
+                    "name": "sda",
+                    "type": "disk",
+                    "size": 2800 * 1024**3,
+                    "fstype": None,
+                    "mountpoint": None,
+                    "model": "USB-HDD",
+                    "tran": "usb",
+                    "rota": True,
+                    "children": [
+                        {
+                            "name": "sda2",
+                            "type": "part",
+                            "size": 2800 * 1024**3,
+                            "fstype": "ntfs",
+                            "mountpoint": "/media/demo/backup",
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+
+    usage_map = {
+        "/": SimpleNamespace(total=937 * 1024**3, used=543 * 1024**3, free=394 * 1024**3),
+        "/data": SimpleNamespace(total=1900 * 1024**3, used=900 * 1024**3, free=1000 * 1024**3),
+        "/media/demo/backup": SimpleNamespace(total=2800 * 1024**3, used=400 * 1024**3, free=2400 * 1024**3),
+    }
+    disks = parse_linux_lsblk_disks(raw, usage_fn=lambda mp: usage_map[mp])
+    assert len(disks) == 3
+    assert [(d.mount, d.kind, d.is_system) for d in disks] == [
+        ("/", "internal_ssd", True),
+        ("/data", "internal_ssd", False),
+        ("/media/demo/backup", "external_hdd", False),
+    ]
+    assert disks[0].label == "系统盘 (/)"
+    assert disks[2].label == "backup"
+
+
+def test_parse_macos_disks() -> None:
+    from cluster_hub.telemetry import parse_macos_disks
+
+    df_out = "\n".join(
+        [
+            "Filesystem     1024-blocks       Used Available Capacity  iused      ifree %iused  Mounted on",
+            "/dev/disk5s2s1  1953276972   16114204 798065692     2%   458735 4286980105    0%   /",
+            "/dev/disk5s1    1953276972 1112207700 798065692    59% 15670665 7980656920    0%   /System/Volumes/Data",
+            "/dev/disk3s1     239362496   10718172 106738640    10%   409781 1067386400    0%   /Volumes/Macintosh HD",
+        ]
+    )
+    diskutil_out = "\n".join(
+        [
+            "MP=/",
+            "   Volume Name:               OS-Disk",
+            "   Protocol:                  USB",
+            "   Solid State:               Yes",
+            "MP=/Volumes/Macintosh HD",
+            "   Volume Name:               Macintosh HD",
+            "   Protocol:                  Apple Fabric",
+            "   Solid State:               Yes",
+        ]
+    )
+    disks = parse_macos_disks(df_out, diskutil_out)
+    assert len(disks) == 2
+    assert disks[0].mount == "/" and disks[0].kind == "external_ssd" and disks[0].is_system is True
+    assert disks[0].label == "OS-Disk (/)"
+    assert abs(disks[0].used_gb - (disks[0].total_gb - disks[0].free_gb)) <= 0.1
+    assert disks[1].mount == "/Volumes/Macintosh HD" and disks[1].kind == "internal_ssd"
+    assert disks[1].label == "Macintosh HD"

@@ -40,7 +40,7 @@ from cluster_hub.telemetry import TelemetryCollector
 
 DEFAULT_HOST = os.environ.get("CLUSTER_HUB_HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.environ.get("CLUSTER_HUB_PORT", "18790"))
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.1"
 
 
 def load_or_create_api_token(data_dir: Path | None = None) -> str:

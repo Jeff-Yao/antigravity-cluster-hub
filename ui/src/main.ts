@@ -38,6 +38,16 @@ interface JobProgress {
   source?: string;
 }
 
+interface DiskInfo {
+  mount: string;
+  label?: string;
+  kind: 'internal_ssd' | 'internal_hdd' | 'external_ssd' | 'external_hdd' | 'nas' | 'disk';
+  total_gb: number;
+  used_gb: number;
+  free_gb: number;
+  is_system?: boolean;
+}
+
 interface NodeSnapshot {
   id: string;
   label: string;
@@ -53,6 +63,7 @@ interface NodeSnapshot {
   disk_total_gb?: number | null;
   disk_used_gb?: number | null;
   disk_free_gb?: number | null;
+  disks?: DiskInfo[];
   gpu_name?: string;
   vram_total_mb?: number | null;
   vram_used_mb?: number | null;
@@ -189,7 +200,7 @@ interface HubState {
   error?: string;
 }
 
-const UI_VERSION = '0.5.0';
+const UI_VERSION = '0.5.1';
 const root = document.getElementById('root')!;
 const app = new App({ name: 'Cluster Hub', version: UI_VERSION }, {});
 
@@ -299,6 +310,17 @@ function barColor(pct: number): string {
   if (pct >= 88) return 'danger';
   if (pct >= 70) return 'warn';
   return 'ok';
+}
+
+function diskKindBadge(kind: string): string {
+  switch (kind) {
+    case 'internal_ssd': return '内置SSD';
+    case 'internal_hdd': return '内置HDD';
+    case 'external_ssd': return '外挂SSD';
+    case 'external_hdd': return '外挂HDD';
+    case 'nas': return 'NAS';
+    default: return '磁盘';
+  }
 }
 
 function sessionKeyOf(j: JobRecord): string {
@@ -515,12 +537,22 @@ function renderNodeCard(n: NodeSnapshot): string {
           : ''
       }
       ${
-        n.disk_total_gb
-          ? `<div class="metric-row">
-              <div class="metric-label"><span>磁盘 (${esc(n.disk_mount || '/')})</span><strong>余 ${esc(n.disk_free_gb)}G / ${esc(n.disk_total_gb)}G</strong></div>
-              <div class="bar"><div class="bar-fill ${barColor(diskPct)}" style="width:${diskPct}%"></div></div>
-            </div>`
-          : ''
+        n.disks && n.disks.length > 0
+          ? n.disks
+              .map((d) => {
+                const dp = fmtPct(d.used_gb, d.total_gb);
+                return `<div class="metric-row">
+                  <div class="metric-label"><span><span class="disk-tag">${esc(diskKindBadge(d.kind))}</span>${esc(d.label || d.mount)}</span><strong>余 ${esc(d.free_gb)}G / ${esc(d.total_gb)}G</strong></div>
+                  <div class="bar"><div class="bar-fill ${barColor(dp)}" style="width:${dp}%"></div></div>
+                </div>`;
+              })
+              .join('')
+          : n.disk_total_gb
+            ? `<div class="metric-row">
+                <div class="metric-label"><span>磁盘 (${esc(n.disk_mount || '/')})</span><strong>余 ${esc(n.disk_free_gb)}G / ${esc(n.disk_total_gb)}G</strong></div>
+                <div class="bar"><div class="bar-fill ${barColor(diskPct)}" style="width:${diskPct}%"></div></div>
+              </div>`
+            : ''
       }
       ${renderSparkline(n)}
       ${ollamaBlock}

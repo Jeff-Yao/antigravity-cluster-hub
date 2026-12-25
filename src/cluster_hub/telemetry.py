@@ -23,6 +23,7 @@ from cluster_hub.config import (
     get_cluster_config,
 )
 from cluster_hub.models import (
+    DiskInfo,
     ExternalActivity,
     GpuProcess,
     MetricPoint,
@@ -323,6 +324,155 @@ def parse_df_k(df_out: str, prefer_cached: bool = False) -> tuple[str, float, fl
         ):
             best = cand
     return best_cached or best
+
+
+_LINUX_SKIP_FS = frozenset(
+    {"swap", "squashfs", "vfat", "tmpfs", "devtmpfs", "overlay", "nfs", "nfs4", "cifs", "smb3", "efivarfs"}
+)
+_LINUX_SKIP_PREFIXES = ("/boot", "/snap", "/sys", "/proc", "/dev", "/run", "/tmp")
+
+
+def parse_linux_lsblk_disks(
+    lsblk_json: str,
+    usage_fn: Callable[[str], object] = shutil.disk_usage,
+) -> list[DiskInfo]:
+    """Parse `lsblk -J -b -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,TRAN,ROTA` into DiskInfo list."""
+    try:
+        data = json.loads(lsblk_json or "{}")
+    except (ValueError, TypeError):
+        return []
+    devices = data.get("blockdevices") if isinstance(data, dict) else None
+    if not isinstance(devices, list):
+        return []
+
+    found: dict[str, DiskInfo] = {}
+
+    def _walk(node: dict[str, object], p_tran: str, p_rota: object, p_model: str) -> None:
+        ntype = str(node.get("type") or "").lower()
+        if ntype in ("loop", "rom"):
+            return
+        tran = str(node.get("tran") or p_tran or "").strip()
+        rota = node.get("rota") if node.get("rota") is not None else p_rota
+        model = str(node.get("model") or p_model or "").strip()
+        fstype = str(node.get("fstype") or "").lower().strip()
+        mount = str(node.get("mountpoint") or "").strip()
+
+        if mount and fstype not in _LINUX_SKIP_FS and not fstype.startswith("fuse."):
+            if not any(mount == p or mount.startswith(p + "/") for p in _LINUX_SKIP_PREFIXES):
+                if mount not in found:
+                    is_ext = tran.lower() in ("usb", "ieee1394", "thunderbolt")
+                    is_hdd = rota in (True, 1, "1", "true", "True")
+                    if is_ext:
+                        kind = "external_hdd" if is_hdd else "external_ssd"
+                    else:
+                        kind = "internal_hdd" if is_hdd else "internal_ssd"
+                    try:
+                        du = usage_fn(mount)
+                        total_gb = round(getattr(du, "total") / (1024**3), 1)
+                        used_gb = round(getattr(du, "used") / (1024**3), 1)
+                        free_gb = round(getattr(du, "free") / (1024**3), 1)
+                    except (OSError, AttributeError, TypeError):
+                        size_b = _parse_int(str(node.get("size") or 0))
+                        total_gb = round(size_b / (1024**3), 1)
+                        used_gb = 0.0
+                        free_gb = 0.0
+
+                    is_sys = mount == "/"
+                    if is_sys:
+                        label = "系统盘 (/)"
+                    elif mount.startswith("/media/") or mount.startswith("/mnt/"):
+                        label = Path(mount).name or mount
+                    else:
+                        label = mount
+                    found[mount] = DiskInfo(
+                        mount=mount,
+                        label=label,
+                        kind=kind,  # type: ignore[arg-type]
+                        total_gb=total_gb,
+                        used_gb=used_gb,
+                        free_gb=free_gb,
+                        is_system=is_sys,
+                    )
+
+        children = node.get("children")
+        if isinstance(children, list):
+            for ch in children:
+                if isinstance(ch, dict):
+                    _walk(ch, tran, rota, model)
+
+    for dev in devices:
+        if isinstance(dev, dict):
+            _walk(dev, "", None, "")
+
+    disks = list(found.values())
+    disks.sort(key=lambda d: (not d.is_system, 0 if d.kind.startswith("internal") else 1, d.mount))
+    return disks
+
+
+def parse_macos_disks(df_out: str, diskutil_out: str) -> list[DiskInfo]:
+    """Parse macOS `df -k` + `MP=...` `diskutil info` output into deduplicated DiskInfo list."""
+    df_map: dict[str, tuple[int, int, int]] = {}
+    for raw in (df_out or "").splitlines()[1:]:
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split(None, 8)
+        if len(parts) < 9 or not parts[1].isdigit():
+            continue
+        total_k = _parse_int(parts[1])
+        used_k = _parse_int(parts[2])
+        avail_k = _parse_int(parts[3])
+        mount = parts[8].strip()
+        if mount == "/" or (mount.startswith("/Volumes/") and "/.timemachine" not in mount):
+            df_map[mount] = (total_k, used_k, avail_k)
+
+    meta_map: dict[str, dict[str, str]] = {}
+    cur_mp = ""
+    for raw in (diskutil_out or "").splitlines():
+        line = raw.strip()
+        if line.startswith("MP="):
+            cur_mp = line[3:].strip()
+            meta_map.setdefault(cur_mp, {})
+        elif cur_mp and ":" in line:
+            k, v = line.split(":", 1)
+            meta_map[cur_mp][k.strip().lower()] = v.strip()
+
+    disks: list[DiskInfo] = []
+    for mount, (total_k, _used_k, avail_k) in df_map.items():
+        total_gb = round(total_k / (1024 * 1024), 1)
+        if total_gb < 1.0:
+            continue
+        free_gb = round(avail_k / (1024 * 1024), 1)
+        used_gb = round(max(0.0, total_gb - free_gb), 1)
+        meta = meta_map.get(mount, {})
+        vol_name = meta.get("volume name", "").strip()
+        proto_low = meta.get("protocol", "").lower()
+        solid_low = meta.get("solid state", "").lower()
+        is_ext = any(k in proto_low for k in ("usb", "thunderbolt", "external", "firewire"))
+        is_ssd = solid_low != "no"
+        if is_ext:
+            kind = "external_ssd" if is_ssd else "external_hdd"
+        else:
+            kind = "internal_ssd" if is_ssd else "internal_hdd"
+        is_sys = mount == "/"
+        if is_sys:
+            label = f"{vol_name} (/)" if vol_name else "系统盘 (/)"
+        else:
+            label = vol_name or Path(mount).name
+        disks.append(
+            DiskInfo(
+                mount=mount,
+                label=label,
+                kind=kind,  # type: ignore[arg-type]
+                total_gb=total_gb,
+                used_gb=used_gb,
+                free_gb=free_gb,
+                is_system=is_sys,
+            )
+        )
+
+    disks.sort(key=lambda d: (not d.is_system, 0 if d.kind.startswith("internal") else 1, d.mount))
+    return disks
 
 
 def parse_ollama_ps(stdout: str) -> list[str]:
@@ -632,14 +782,38 @@ class TelemetryCollector:
         snap.mem_used_mb = mem_used
         snap.mem_available_mb = mem_avail
 
-        try:
-            du = shutil.disk_usage(local_cfg.disk_mount or "/")
-            snap.disk_mount = local_cfg.disk_mount or "/"
-            snap.disk_total_gb = round(du.total / (1024**3), 1)
-            snap.disk_used_gb = round(du.used / (1024**3), 1)
-            snap.disk_free_gb = round(du.free / (1024**3), 1)
-        except OSError:
-            pass
+        rc_d, out_d, _ = _run_cmd_sync(
+            ["lsblk", "-J", "-b", "-o", "NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,TRAN,ROTA"],
+            timeout=2.5,
+        )
+        local_disks = parse_linux_lsblk_disks(out_d) if rc_d == 0 and out_d.strip() else []
+        if local_disks:
+            snap.disks = local_disks
+            d0 = local_disks[0]
+            snap.disk_mount = d0.mount
+            snap.disk_total_gb = d0.total_gb
+            snap.disk_used_gb = d0.used_gb
+            snap.disk_free_gb = d0.free_gb
+        else:
+            try:
+                du = shutil.disk_usage(local_cfg.disk_mount or "/")
+                snap.disk_mount = local_cfg.disk_mount or "/"
+                snap.disk_total_gb = round(du.total / (1024**3), 1)
+                snap.disk_used_gb = round(du.used / (1024**3), 1)
+                snap.disk_free_gb = round(du.free / (1024**3), 1)
+                snap.disks = [
+                    DiskInfo(
+                        mount=snap.disk_mount,
+                        label="系统盘 (/)" if snap.disk_mount == "/" else snap.disk_mount,
+                        kind="disk",
+                        total_gb=snap.disk_total_gb,
+                        used_gb=snap.disk_used_gb,
+                        free_gb=snap.disk_free_gb,
+                        is_system=snap.disk_mount == "/",
+                    )
+                ]
+            except OSError:
+                pass
 
         rc, out, err = _run_cmd_sync(
             [
@@ -765,7 +939,13 @@ class TelemetryCollector:
             'echo "__MEMBYTES__"; sysctl -n hw.memsize; '
             'echo "__VMSTAT__"; vm_stat; '
             'echo "__TOP__"; top -l 1 -n 0 | grep "CPU usage"; '
-            f'echo "__DF__"; df -k {rn.disk_mount or "/"}; '
+            'echo "__DF__"; df -k; '
+            'echo "__DISKS__"; '
+            'for mp in "/" /Volumes/*; do '
+            '[ -e "$mp" ] || continue; [ -L "$mp" ] && continue; '
+            'echo "MP=$mp"; '
+            'diskutil info "$mp" 2>/dev/null | grep -E "Volume Name:|Protocol:|Solid State:" || true; '
+            'done; '
             'echo "__OLLAMA__"; (command -v ollama >/dev/null 2>&1 || [ -x /opt/homebrew/bin/ollama ]) '
             '&& /opt/homebrew/bin/ollama ps 2>/dev/null || true'
         )
@@ -803,7 +983,10 @@ class TelemetryCollector:
         mem_bytes = _parse_int("\n".join(sections.get("__MEMBYTES__", [])).strip())
         mem_total, mem_used, mem_avail = parse_mac_vm_stat("\n".join(sections.get("__VMSTAT__", [])), mem_bytes)
         cpu_pct = parse_mac_cpu("\n".join(sections.get("__TOP__", [])))
-        df_info = parse_df_k("\n".join(sections.get("__DF__", [])))
+        df_text = "\n".join(sections.get("__DF__", []))
+        disks_text = "\n".join(sections.get("__DISKS__", []))
+        mac_disks = parse_macos_disks(df_text, disks_text)
+        df_info = parse_df_k(df_text)
         ollama_models = parse_ollama_ps("\n".join(sections.get("__OLLAMA__", [])))
 
         snap = NodeSnapshot(
@@ -820,8 +1003,26 @@ class TelemetryCollector:
             ollama_models=ollama_models,
             updated_at=now,
         )
-        if df_info:
+        if mac_disks:
+            snap.disks = mac_disks
+            d0 = mac_disks[0]
+            snap.disk_mount = d0.mount
+            snap.disk_total_gb = d0.total_gb
+            snap.disk_used_gb = d0.used_gb
+            snap.disk_free_gb = d0.free_gb
+        elif df_info:
             snap.disk_mount, snap.disk_total_gb, snap.disk_used_gb, snap.disk_free_gb = df_info
+            snap.disks = [
+                DiskInfo(
+                    mount=snap.disk_mount,
+                    label="系统盘 (/)" if snap.disk_mount == "/" else Path(snap.disk_mount).name,
+                    kind="disk",
+                    total_gb=snap.disk_total_gb,
+                    used_gb=snap.disk_used_gb,
+                    free_gb=snap.disk_free_gb,
+                    is_system=snap.disk_mount == "/",
+                )
+            ]
         self._record_node_history(rn.id, snap, now)
         self._snapshots[rn.id] = snap
 
@@ -889,6 +1090,17 @@ class TelemetryCollector:
         df_info = parse_df_k("\n".join(sections.get("__DF__", [])))
         if df_info:
             snap.disk_mount, snap.disk_total_gb, snap.disk_used_gb, snap.disk_free_gb = df_info
+            snap.disks = [
+                DiskInfo(
+                    mount=snap.disk_mount,
+                    label="系统盘 (/)" if snap.disk_mount == "/" else snap.disk_mount,
+                    kind="disk",
+                    total_gb=snap.disk_total_gb,
+                    used_gb=snap.disk_used_gb,
+                    free_gb=snap.disk_free_gb,
+                    is_system=snap.disk_mount == "/",
+                )
+            ]
         self._record_node_history(rn.id, snap, now)
         self._snapshots[rn.id] = snap
         return snap
@@ -937,6 +1149,17 @@ class TelemetryCollector:
         df_info = parse_df_k("\n".join(sections.get("__DF__", [])), prefer_cached=rn.prefer_cached_disk)
         if df_info:
             snap.disk_mount, snap.disk_total_gb, snap.disk_used_gb, snap.disk_free_gb = df_info
+            snap.disks = [
+                DiskInfo(
+                    mount=snap.disk_mount,
+                    label=snap.disk_mount,
+                    kind="nas",
+                    total_gb=snap.disk_total_gb,
+                    used_gb=snap.disk_used_gb,
+                    free_gb=snap.disk_free_gb,
+                    is_system=False,
+                )
+            ]
         mem_parts = "\n".join(sections.get("__MEM__", [])).split()
         if len(mem_parts) >= 2:
             snap.mem_total_mb = _parse_int(mem_parts[0])

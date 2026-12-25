@@ -272,6 +272,16 @@ class SessionSummary(BaseModel):
     total: int = 0
 
 
+class DiskInfo(BaseModel):
+    mount: str
+    label: str = ""
+    kind: Literal["internal_ssd", "internal_hdd", "external_ssd", "external_hdd", "nas", "disk"] = "disk"
+    total_gb: float = 0.0
+    used_gb: float = 0.0
+    free_gb: float = 0.0
+    is_system: bool = False
+
+
 class NodeSnapshot(BaseModel):
     id: str
     label: str
@@ -287,6 +297,7 @@ class NodeSnapshot(BaseModel):
     disk_total_gb: float | None = None
     disk_used_gb: float | None = None
     disk_free_gb: float | None = None
+    disks: list[DiskInfo] = Field(default_factory=list)
     gpu_name: str = ""
     vram_total_mb: int | None = None
     vram_used_mb: int | None = None

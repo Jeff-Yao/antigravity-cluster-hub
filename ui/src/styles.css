@@ -872,3 +872,14 @@ details.cmd-fold summary { cursor: pointer; user-select: none; }
 .gantt-schedule-lane .gantt-lane-label {
   background: var(--bg);
 }
+
+.disk-tag {
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-muted);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  margin-right: 4px;
+  font-weight: 500;
+}
