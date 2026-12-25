@@ -58,14 +58,13 @@ def evaluate_command(command: str) -> dict[str, str]:
         return {"decision": "allow"}
     if "CLUSTER_HUB_BYPASS=1" in cmd:
         return {"decision": "allow"}
-    if _SAFE_PREFIX_RE.match(cmd) and not any(
-        p.search(cmd) for p in (_HEAVY_GPU_PATTERNS[0], _HEAVY_GPU_PATTERNS[1], _HEAVY_GPU_PATTERNS[2])
-    ):
-        # Allow short read-only/test invocations unless chained with an explicit distributed launcher
-        return {"decision": "allow"}
-    for pat in _HEAVY_GPU_PATTERNS:
-        if pat.search(cmd):
-            return {"decision": "deny", "reason": _DENY_REASON}
+    segments = [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||[;|\n])\s*", cmd) if seg.strip()]
+    for seg in segments:
+        if _SAFE_PREFIX_RE.match(seg):
+            continue
+        for pat in _HEAVY_GPU_PATTERNS:
+            if pat.search(seg):
+                return {"decision": "deny", "reason": _DENY_REASON}
     return {"decision": "allow"}
 
 
